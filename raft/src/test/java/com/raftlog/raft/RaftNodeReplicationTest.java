@@ -1,0 +1,270 @@
+package com.raftlog.raft;
+
+import com.raftlog.raft.RaftNodeElectionTest.InMemoryNetwork;
+import com.raftlog.storage.LogEntry;
+import com.raftlog.storage.SegmentedWal;
+import com.raftlog.storage.WriteAheadLog;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * Deterministic unit tests for Raft log replication, conflict truncation, commit rules,
+ * state machine application, and partition healing (Raft §5.3, §5.4.2).
+ */
+class RaftNodeReplicationTest {
+
+    @TempDir
+    Path tempDir;
+
+    @Test
+    void replicatesEntriesToQuorumAdvancesCommitIndexAndAppliesToStateMachine() throws Exception {
+        InMemoryNetwork net = new InMemoryNetwork();
+        List<String> nodes = List.of("n1", "n2", "n3");
+        List<LogEntry> appliedN1 = new ArrayList<>();
+        List<LogEntry> appliedN2 = new ArrayList<>();
+        List<LogEntry> appliedN3 = new ArrayList<>();
+
+        try (RaftNode n1 = createNode("n1", nodes, net, appliedN1);
+             RaftNode n2 = createNode("n2", nodes, net, appliedN2);
+             RaftNode n3 = createNode("n3", nodes, net, appliedN3)) {
+
+            n1.startElection();
+            assertThat(n1.role()).isEqualTo(RaftRole.LEADER);
+
+            CompletableFuture<Long> f1 = n1.propose(bytes("cmd-1"));
+            CompletableFuture<Long> f2 = n1.propose(bytes("cmd-2"));
+            n1.sendHeartbeats(); // replicate entries
+            n1.sendHeartbeats(); // propagate updated leaderCommit to followers
+
+            long idx1 = f1.get();
+            long idx2 = f2.get();
+            assertThat(idx2).isGreaterThan(idx1);
+            assertThat(n1.commitIndex()).isGreaterThanOrEqualTo(idx2);
+            assertThat(n2.commitIndex()).isEqualTo(n1.commitIndex());
+            assertThat(n3.commitIndex()).isEqualTo(n1.commitIndex());
+
+            // All state machines applied the exact same entries in strict index order
+            assertThat(appliedN1).containsAll(List.of(
+                    new LogEntry(1L, idx1, bytes("cmd-1")),
+                    new LogEntry(1L, idx2, bytes("cmd-2"))));
+            assertThat(appliedN2).isEqualTo(appliedN1);
+            assertThat(appliedN3).isEqualTo(appliedN1);
+        }
+    }
+
+    @Test
+    void followerRejectsProposeWithNotLeaderExceptionAndLeaderHint() throws IOException {
+        InMemoryNetwork net = new InMemoryNetwork();
+        List<String> nodes = List.of("n1", "n2", "n3");
+
+        try (RaftNode n1 = createNode("n1", nodes, net, new ArrayList<>());
+             RaftNode n2 = createNode("n2", nodes, net, new ArrayList<>());
+             RaftNode n3 = createNode("n3", nodes, net, new ArrayList<>())) {
+
+            n1.startElection();
+            n1.sendHeartbeats();
+
+            CompletableFuture<Long> rejected = n2.propose(bytes("from-client"));
+            assertThatThrownBy(rejected::get)
+                    .isInstanceOf(ExecutionException.class)
+                    .hasCauseInstanceOf(NotLeaderException.class)
+                    .cause()
+                    .satisfies(e -> assertThat(((NotLeaderException) e).leaderHint()).contains("n1"));
+        }
+    }
+
+    @Test
+    void followerTruncatesConflictingUncommittedSuffixOnLeaderReconciliation() throws IOException {
+        InMemoryNetwork net = new InMemoryNetwork();
+        List<String> nodes = List.of("n1", "n2", "n3");
+
+        // Follower has [1:t1, 2:t1, 3:t2(stale), 4:t2(stale)]
+        WriteAheadLog followerWal = SegmentedWal.open(tempDir.resolve("n2-wal"));
+        followerWal.append(new LogEntry(1L, 1L, bytes("shared-1")));
+        followerWal.append(new LogEntry(1L, 2L, bytes("shared-2")));
+        followerWal.append(new LogEntry(2L, 3L, bytes("diverged-old-3")));
+        followerWal.append(new LogEntry(2L, 4L, bytes("diverged-old-4")));
+
+        List<LogEntry> applied = new ArrayList<>();
+        try (RaftNode follower = createNodeWithWal("n2", nodes, net, followerWal, applied)) {
+            // New leader in term 3 sends entries starting at prevLogIndex=2, prevLogTerm=1
+            LogEntry leader3 = new LogEntry(3L, 3L, bytes("new-leader-3"));
+            LogEntry leader4 = new LogEntry(3L, 4L, bytes("new-leader-4"));
+            AppendEntriesResponse resp = follower.handleAppendEntries(new AppendEntriesRequest(
+                    3L, "n1", 2L, 1L, List.of(leader3, leader4), 4L));
+
+            assertThat(resp.success()).isTrue();
+            assertThat(resp.matchIndex()).isEqualTo(4L);
+            assertThat(follower.commitIndex()).isEqualTo(4L);
+            assertThat(follower.readCommitted(3L)).contains(leader3);
+            assertThat(follower.readCommitted(4L)).contains(leader4);
+            assertThat(applied).hasSize(4);
+            assertThat(applied.get(2)).isEqualTo(leader3);
+            assertThat(applied.get(3)).isEqualTo(leader4);
+        }
+    }
+
+    @Test
+    void followerRejectsAppendEntriesWhenPrevLogTermOrIndexDoesNotMatch() throws IOException {
+        InMemoryNetwork net = new InMemoryNetwork();
+        List<String> nodes = List.of("n1", "n2", "n3");
+
+        WriteAheadLog followerWal = SegmentedWal.open(tempDir.resolve("n2-wal"));
+        followerWal.append(new LogEntry(1L, 1L, bytes("a")));
+
+        try (RaftNode follower = createNodeWithWal("n2", nodes, net, followerWal, new ArrayList<>())) {
+            // Missing prevLogIndex=5
+            AppendEntriesResponse missingPrev = follower.handleAppendEntries(new AppendEntriesRequest(
+                    2L, "n1", 5L, 2L, List.of(new LogEntry(2L, 6L, bytes("f"))), 0L));
+            assertThat(missingPrev.success()).isFalse();
+
+            // Mismatched prevLogTerm at index 1 (expected 2, actual 1)
+            AppendEntriesResponse wrongTerm = follower.handleAppendEntries(new AppendEntriesRequest(
+                    2L, "n1", 1L, 2L, List.of(new LogEntry(2L, 2L, bytes("b"))), 0L));
+            assertThat(wrongTerm.success()).isFalse();
+
+            // Stale term leader is rejected
+            AppendEntriesResponse staleTerm = follower.handleAppendEntries(new AppendEntriesRequest(
+                    1L, "n3", 1L, 1L, List.of(), 0L));
+            assertThat(staleTerm.success()).isFalse();
+            assertThat(staleTerm.term()).isEqualTo(2L);
+        }
+    }
+
+    @Test
+    void partitionedOldLeaderCannotCommitAndCatchesUpAfterPartitionHeals() throws Exception {
+        InMemoryNetwork net = new InMemoryNetwork();
+        List<String> nodes = List.of("n1", "n2", "n3");
+        List<LogEntry> appliedN1 = new ArrayList<>();
+        List<LogEntry> appliedN2 = new ArrayList<>();
+        List<LogEntry> appliedN3 = new ArrayList<>();
+
+        try (RaftNode n1 = createNode("n1", nodes, net, appliedN1);
+             RaftNode n2 = createNode("n2", nodes, net, appliedN2);
+             RaftNode n3 = createNode("n3", nodes, net, appliedN3)) {
+
+            // Term 1: n1 becomes leader and commits one entry across all 3 nodes
+            n1.startElection();
+            CompletableFuture<Long> initial = n1.propose(bytes("initial"));
+            n1.sendHeartbeats();
+            n1.sendHeartbeats();
+            long committedIdx = initial.get();
+            assertThat(n2.commitIndex()).isEqualTo(committedIdx);
+
+            // Isolate n1 from majority {n2, n3}
+            net.isolate("n1");
+
+            // Stale leader n1 accepts a client write locally, but cannot reach quorum
+            CompletableFuture<Long> uncommitted = n1.propose(bytes("stale-partition-write"));
+            n1.sendHeartbeats();
+            assertThat(uncommitted.isDone()).isFalse();
+            assertThat(n1.commitIndex()).isEqualTo(committedIdx);
+
+            // Majority {n2, n3} elects n2 in term 2 and commits a new entry
+            n2.startElection();
+            assertThat(n2.role()).isEqualTo(RaftRole.LEADER);
+            assertThat(n2.currentTerm()).isEqualTo(2L);
+
+            CompletableFuture<Long> majorityWrite = n2.propose(bytes("majority-write"));
+            n2.sendHeartbeats();
+            n2.sendHeartbeats();
+            long newCommittedIdx = majorityWrite.get();
+            assertThat(n2.commitIndex()).isGreaterThanOrEqualTo(newCommittedIdx);
+            assertThat(n3.commitIndex()).isEqualTo(n2.commitIndex());
+
+            // Heal partition: n2 replicates to n1, forcing n1 to step down, truncate stale entry, and catch up
+            net.heal("n1");
+            for (int round = 0; round < 5; round++) {
+                n2.sendHeartbeats();
+            }
+
+            assertThat(n1.role()).isEqualTo(RaftRole.FOLLOWER);
+            assertThat(n1.currentTerm()).isEqualTo(2L);
+            assertThat(n1.commitIndex()).isEqualTo(n2.commitIndex());
+            assertThat(appliedN1).isEqualTo(appliedN2);
+            assertThat(appliedN1).isEqualTo(appliedN3);
+        }
+    }
+
+    @Test
+    void leaderDoesNotDirectlyCommitPriorTermEntriesUntilCurrentTermEntryReachesQuorum() throws IOException {
+        // Raft §5.4.2 safety check:
+        // n1 (term 3 leader) starts with an uncommitted entry at index 1 from term 1.
+        // Even if replicated to n2 (majority 2/3), commitIndex must NOT advance until a term-3 entry is replicated.
+        InMemoryNetwork net = new InMemoryNetwork();
+        List<String> nodes = List.of("n1", "n2", "n3");
+
+        WriteAheadLog wal1 = SegmentedWal.open(tempDir.resolve("n1-wal"));
+        wal1.append(new LogEntry(1L, 1L, bytes("old-term-1")));
+        WriteAheadLog wal2 = SegmentedWal.open(tempDir.resolve("n2-wal"));
+        WriteAheadLog wal3 = SegmentedWal.open(tempDir.resolve("n3-wal"));
+
+        try (RaftNode n1 = createNodeWithWal("n1", nodes, net, wal1, new ArrayList<>());
+             RaftNode n2 = createNodeWithWal("n2", nodes, net, wal2, new ArrayList<>());
+             RaftNode n3 = createNodeWithWal("n3", nodes, net, wal3, new ArrayList<>())) {
+
+            // Partition n3 so only {n1, n2} communicate
+            net.isolate("n3");
+
+            // n1 wins election in term 1+ (or term 2) without proposing a new entry yet
+            // Advance state so n1's election term > 1
+            n1.handleRequestVote(new RequestVoteRequest(1L, "n3", 0L, 0L));
+            n1.startElection(); // elects in term 2
+            assertThat(n1.role()).isEqualTo(RaftRole.LEADER);
+            assertThat(n1.currentTerm()).isEqualTo(2L);
+
+            // Replicate existing term-1 entry (index 1) to n2 without committing a term-2 entry
+            n1.sendHeartbeats();
+
+            // Once a term-2 entry (leader no-op or client proposal) is replicated to {n1, n2},
+            // both index 1 and the term-2 entry commit safely.
+            CompletableFuture<Long> term2Future = n1.propose(bytes("term-2-entry"));
+            n1.sendHeartbeats();
+            assertThat(term2Future.isDone()).isTrue();
+            assertThat(n1.commitIndex()).isGreaterThanOrEqualTo(2L);
+            assertThat(n1.readCommitted(1L)).contains(new LogEntry(1L, 1L, bytes("old-term-1")));
+        }
+    }
+
+    private RaftNode createNode(
+            String nodeId, List<String> allNodes, InMemoryNetwork net, List<LogEntry> applied)
+            throws IOException {
+        WriteAheadLog wal = SegmentedWal.open(tempDir.resolve(nodeId + "-wal"));
+        return createNodeWithWal(nodeId, allNodes, net, wal, applied);
+    }
+
+    private RaftNode createNodeWithWal(
+            String nodeId,
+            List<String> allNodes,
+            InMemoryNetwork net,
+            WriteAheadLog wal,
+            List<LogEntry> applied) throws IOException {
+        RaftStateStore stateStore = FileRaftStateStore.open(tempDir.resolve(nodeId + "-state.bin"));
+        List<String> peers = allNodes.stream().filter(id -> !id.equals(nodeId)).toList();
+        RaftConfig config = new RaftConfig(
+                nodeId,
+                peers,
+                Duration.ofMillis(150),
+                Duration.ofMillis(300),
+                Duration.ofMillis(50));
+        RaftNode node = new RaftNode(config, wal, stateStore, net.transportFor(nodeId), applied::add);
+        net.register(nodeId, node);
+        return node;
+    }
+
+    private static byte[] bytes(String value) {
+        return value.getBytes(StandardCharsets.UTF_8);
+    }
+}

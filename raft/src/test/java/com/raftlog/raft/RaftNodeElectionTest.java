@@ -1,0 +1,279 @@
+package com.raftlog.raft;
+
+import com.raftlog.storage.LogEntry;
+import com.raftlog.storage.SegmentedWal;
+import com.raftlog.storage.WriteAheadLog;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * Deterministic unit tests for Raft leader election safety and vote-granting rules (Raft §5.2, §5.4.1).
+ */
+class RaftNodeElectionTest {
+
+    @TempDir
+    Path tempDir;
+
+    @Test
+    void startsAsFollowerInTermZeroAndElectsLeaderWithMajorityQuorum() throws IOException {
+        InMemoryNetwork net = new InMemoryNetwork();
+        List<String> nodes = List.of("n1", "n2", "n3");
+
+        try (RaftNode n1 = createNode("n1", nodes, net);
+             RaftNode n2 = createNode("n2", nodes, net);
+             RaftNode n3 = createNode("n3", nodes, net)) {
+
+            assertThat(n1.role()).isEqualTo(RaftRole.FOLLOWER);
+            assertThat(n1.currentTerm()).isZero();
+            assertThat(n1.votedFor()).isEmpty();
+
+            n1.startElection();
+
+            assertThat(n1.role()).isEqualTo(RaftRole.LEADER);
+            assertThat(n1.currentTerm()).isEqualTo(1L);
+            assertThat(n1.votedFor()).contains("n1");
+            assertThat(n2.role()).isEqualTo(RaftRole.FOLLOWER);
+            assertThat(n2.currentTerm()).isEqualTo(1L);
+            assertThat(n2.votedFor()).contains("n1");
+            assertThat(n3.role()).isEqualTo(RaftRole.FOLLOWER);
+            assertThat(n3.currentTerm()).isEqualTo(1L);
+        }
+    }
+
+    @Test
+    void grantsAtMostOneVotePerTermAndIsIdempotentForSameCandidate() throws IOException {
+        InMemoryNetwork net = new InMemoryNetwork();
+        List<String> nodes = List.of("n1", "n2", "n3");
+
+        try (RaftNode n1 = createNode("n1", nodes, net)) {
+            RequestVoteResponse first = n1.handleRequestVote(new RequestVoteRequest(2L, "n2", 0L, 0L));
+            assertThat(first.voteGranted()).isTrue();
+            assertThat(first.term()).isEqualTo(2L);
+            assertThat(n1.votedFor()).contains("n2");
+
+            // Duplicate request from the same candidate in the same term must still succeed
+            RequestVoteResponse retry = n1.handleRequestVote(new RequestVoteRequest(2L, "n2", 0L, 0L));
+            assertThat(retry.voteGranted()).isTrue();
+
+            // Different candidate in the same term must be rejected
+            RequestVoteResponse rival = n1.handleRequestVote(new RequestVoteRequest(2L, "n3", 0L, 0L));
+            assertThat(rival.voteGranted()).isFalse();
+            assertThat(n1.votedFor()).contains("n2");
+
+            // Stale term request must be rejected
+            RequestVoteResponse stale = n1.handleRequestVote(new RequestVoteRequest(1L, "n3", 10L, 1L));
+            assertThat(stale.voteGranted()).isFalse();
+            assertThat(stale.term()).isEqualTo(2L);
+        }
+    }
+
+    @Test
+    void rejectsVoteForCandidateWithLessUpToDateLog() throws IOException {
+        InMemoryNetwork net = new InMemoryNetwork();
+        List<String> nodes = List.of("n1", "n2", "n3");
+        WriteAheadLog wal = SegmentedWal.open(tempDir.resolve("n1-wal"));
+        wal.append(entry(1L, 1L, "a"));
+        wal.append(entry(2L, 2L, "b"));
+        wal.append(entry(2L, 3L, "c"));
+
+        try (RaftNode voter = createNodeWithWal("n1", nodes, net, wal)) {
+            // Lower lastLogTerm (1 < 2) even with longer log (index 10 > 3) must be rejected
+            RequestVoteResponse lowerTerm = voter.handleRequestVote(
+                    new RequestVoteRequest(3L, "n2", 10L, 1L));
+            assertThat(lowerTerm.voteGranted()).isFalse();
+            assertThat(voter.currentTerm()).isEqualTo(3L);
+            assertThat(voter.votedFor()).isEmpty();
+
+            // Same lastLogTerm (2 == 2) but shorter log (index 2 < 3) must be rejected
+            RequestVoteResponse shorterLog = voter.handleRequestVote(
+                    new RequestVoteRequest(3L, "n2", 2L, 2L));
+            assertThat(shorterLog.voteGranted()).isFalse();
+
+            // Same lastLogTerm (2 == 2) and equal/longer log (index 3 >= 3) must be granted
+            RequestVoteResponse upToDate = voter.handleRequestVote(
+                    new RequestVoteRequest(3L, "n3", 3L, 2L));
+            assertThat(upToDate.voteGranted()).isTrue();
+            assertThat(voter.votedFor()).contains("n3");
+        }
+    }
+
+    @Test
+    void candidateCannotWinElectionWithoutMajorityQuorum() throws IOException {
+        InMemoryNetwork net = new InMemoryNetwork();
+        List<String> nodes = List.of("n1", "n2", "n3");
+
+        try (RaftNode n1 = createNode("n1", nodes, net);
+             RaftNode n2 = createNode("n2", nodes, net);
+             RaftNode n3 = createNode("n3", nodes, net)) {
+
+            // Isolate n1 from both peers
+            net.isolate("n1");
+
+            n1.startElection();
+
+            assertThat(n1.role()).isEqualTo(RaftRole.CANDIDATE);
+            assertThat(n1.currentTerm()).isEqualTo(1L);
+            assertThat(n2.currentTerm()).isZero();
+            assertThat(n3.currentTerm()).isZero();
+        }
+    }
+
+    @Test
+    void leaderStepsDownToFollowerUponSeeingHigherTerm() throws IOException {
+        InMemoryNetwork net = new InMemoryNetwork();
+        List<String> nodes = List.of("n1", "n2", "n3");
+
+        try (RaftNode n1 = createNode("n1", nodes, net);
+             RaftNode n2 = createNode("n2", nodes, net);
+             RaftNode n3 = createNode("n3", nodes, net)) {
+
+            n1.startElection();
+            assertThat(n1.role()).isEqualTo(RaftRole.LEADER);
+            assertThat(n1.currentTerm()).isEqualTo(1L);
+
+            // Receive AppendEntries from a new leader in term 5
+            AppendEntriesResponse response = n1.handleAppendEntries(
+                    new AppendEntriesRequest(5L, "n2", 0L, 0L, List.of(), 0L));
+
+            assertThat(response.success()).isTrue();
+            assertThat(n1.role()).isEqualTo(RaftRole.FOLLOWER);
+            assertThat(n1.currentTerm()).isEqualTo(5L);
+            assertThat(n1.leaderId()).contains("n2");
+            assertThat(n1.votedFor()).isEmpty();
+        }
+    }
+
+    @Test
+    void persistsTermAndVoteBeforeRespondingToVoteRequest() throws IOException {
+        InMemoryNetwork net = new InMemoryNetwork();
+        List<String> nodes = List.of("n1", "n2", "n3");
+        Path statePath = tempDir.resolve("n1-state.bin");
+        Path walDir = tempDir.resolve("n1-wal");
+
+        try (RaftNode n1 = new RaftNode(
+                config("n1", nodes),
+                SegmentedWal.open(walDir),
+                FileRaftStateStore.open(statePath),
+                net.transportFor("n1"),
+                entry -> {})) {
+            RequestVoteResponse resp = n1.handleRequestVote(new RequestVoteRequest(4L, "n2", 0L, 0L));
+            assertThat(resp.voteGranted()).isTrue();
+        }
+
+        // Reopen node after simulated crash; it must remember term=4 and votedFor=n2
+        try (RaftNode restarted = new RaftNode(
+                config("n1", nodes),
+                SegmentedWal.open(walDir),
+                FileRaftStateStore.open(statePath),
+                net.transportFor("n1"),
+                entry -> {})) {
+            assertThat(restarted.currentTerm()).isEqualTo(4L);
+            assertThat(restarted.votedFor()).contains("n2");
+
+            // Must refuse to vote for n3 in term 4 after restart
+            RequestVoteResponse rival = restarted.handleRequestVote(
+                    new RequestVoteRequest(4L, "n3", 0L, 0L));
+            assertThat(rival.voteGranted()).isFalse();
+        }
+    }
+
+    private RaftNode createNode(String nodeId, List<String> allNodes, InMemoryNetwork net) throws IOException {
+        WriteAheadLog wal = SegmentedWal.open(tempDir.resolve(nodeId + "-wal"));
+        return createNodeWithWal(nodeId, allNodes, net, wal);
+    }
+
+    private RaftNode createNodeWithWal(
+            String nodeId, List<String> allNodes, InMemoryNetwork net, WriteAheadLog wal) throws IOException {
+        RaftStateStore stateStore = FileRaftStateStore.open(tempDir.resolve(nodeId + "-state.bin"));
+        RaftNode node = new RaftNode(
+                config(nodeId, allNodes),
+                wal,
+                stateStore,
+                net.transportFor(nodeId),
+                entry -> {});
+        net.register(nodeId, node);
+        return node;
+    }
+
+    private static RaftConfig config(String nodeId, List<String> allNodes) {
+        List<String> peers = allNodes.stream().filter(id -> !id.equals(nodeId)).toList();
+        return new RaftConfig(
+                nodeId,
+                peers,
+                Duration.ofMillis(150),
+                Duration.ofMillis(300),
+                Duration.ofMillis(50));
+    }
+
+    private static LogEntry entry(long term, long index, String payload) {
+        return new LogEntry(term, index, payload.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /**
+     * Synchronous in-memory Raft transport harness supporting partitions for deterministic tests.
+     */
+    static final class InMemoryNetwork {
+        private final Map<String, RaftRpcHandler> handlers = new HashMap<>();
+        private final Set<String> isolatedNodes = new HashSet<>();
+
+        void register(String nodeId, RaftRpcHandler handler) {
+            handlers.put(nodeId, handler);
+        }
+
+        void isolate(String nodeId) {
+            isolatedNodes.add(nodeId);
+        }
+
+        void heal(String nodeId) {
+            isolatedNodes.remove(nodeId);
+        }
+
+        RaftTransport transportFor(String senderId) {
+            return new RaftTransport() {
+                @Override
+                public CompletableFuture<RequestVoteResponse> sendRequestVote(
+                        String peerId, RequestVoteRequest request) {
+                    if (isolatedNodes.contains(senderId) || isolatedNodes.contains(peerId)) {
+                        return CompletableFuture.failedFuture(new IOException("Network partition"));
+                    }
+                    RaftRpcHandler target = handlers.get(peerId);
+                    if (target == null) {
+                        return CompletableFuture.failedFuture(new IOException("Unknown peer: " + peerId));
+                    }
+                    return CompletableFuture.completedFuture(target.handleRequestVote(request));
+                }
+
+                @Override
+                public CompletableFuture<AppendEntriesResponse> sendAppendEntries(
+                        String peerId, AppendEntriesRequest request) {
+                    if (isolatedNodes.contains(senderId) || isolatedNodes.contains(peerId)) {
+                        return CompletableFuture.failedFuture(new IOException("Network partition"));
+                    }
+                    RaftRpcHandler target = handlers.get(peerId);
+                    if (target == null) {
+                        return CompletableFuture.failedFuture(new IOException("Unknown peer: " + peerId));
+                    }
+                    return CompletableFuture.completedFuture(target.handleAppendEntries(request));
+                }
+
+                @Override
+                public void close() {
+                }
+            };
+        }
+    }
+}
