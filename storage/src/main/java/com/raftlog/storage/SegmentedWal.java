@@ -4,6 +4,8 @@ import com.raftlog.storage.CorruptedRecordException.Reason;
 
 import java.io.IOException;
 import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -31,9 +33,13 @@ public final class SegmentedWal implements WriteAheadLog {
     /** Default maximum segment size (64 MiB). */
     public static final long DEFAULT_MAX_SEGMENT_SIZE_BYTES = 64L * 1024 * 1024;
 
+    /** Name of the exclusive lock file created inside the WAL directory. */
+    public static final String LOCK_FILE_NAME = "LOCK";
+
     private final Path directory;
     private final long maxSegmentSizeBytes;
     private final boolean syncOnAppend;
+    private final DirectoryLock directoryLock;
     private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
     private final List<LogSegment> segments;
     private final long recoveredTruncatedBytes;
@@ -43,11 +49,13 @@ public final class SegmentedWal implements WriteAheadLog {
             Path directory,
             long maxSegmentSizeBytes,
             boolean syncOnAppend,
+            DirectoryLock directoryLock,
             List<LogSegment> segments,
             long recoveredTruncatedBytes) {
         this.directory = directory;
         this.maxSegmentSizeBytes = maxSegmentSizeBytes;
         this.syncOnAppend = syncOnAppend;
+        this.directoryLock = directoryLock;
         this.segments = segments;
         this.recoveredTruncatedBytes = recoveredTruncatedBytes;
     }
@@ -85,11 +93,12 @@ public final class SegmentedWal implements WriteAheadLog {
 
         Files.createDirectories(directory);
 
-        List<SegmentFile> discovered = discoverSegmentFiles(directory);
-        List<LogSegment> opened = new ArrayList<>(Math.max(1, discovered.size()));
+        DirectoryLock directoryLock = acquireDirectoryLock(directory);
+        List<LogSegment> opened = new ArrayList<>();
         long truncatedBytes = 0L;
 
         try {
+            List<SegmentFile> discovered = discoverSegmentFiles(directory);
             if (discovered.isEmpty()) {
                 Path initialPath = directory.resolve(LogSegment.fileName(1L));
                 opened.add(LogSegment.open(initialPath, 1L, true));
@@ -126,10 +135,12 @@ public final class SegmentedWal implements WriteAheadLog {
             }
         } catch (IOException | RuntimeException e) {
             closeAllSuppressing(opened, e);
+            closeSuppressing(directoryLock, e);
             throw e;
         }
 
-        return new SegmentedWal(directory, maxSegmentSizeBytes, syncOnAppend, opened, truncatedBytes);
+        return new SegmentedWal(
+                directory, maxSegmentSizeBytes, syncOnAppend, directoryLock, opened, truncatedBytes);
     }
 
     @Override
@@ -389,6 +400,15 @@ public final class SegmentedWal implements WriteAheadLog {
                     }
                 }
             }
+            try {
+                directoryLock.close();
+            } catch (IOException e) {
+                if (firstError == null) {
+                    firstError = e;
+                } else {
+                    firstError.addSuppressed(e);
+                }
+            }
             if (firstError != null) {
                 throw firstError;
             }
@@ -489,12 +509,78 @@ public final class SegmentedWal implements WriteAheadLog {
         }
     }
 
+    private static DirectoryLock acquireDirectoryLock(Path directory) throws IOException {
+        Path lockPath = directory.resolve(LOCK_FILE_NAME);
+        FileChannel lockChannel = FileChannel.open(
+                lockPath,
+                StandardOpenOption.CREATE,
+                StandardOpenOption.WRITE);
+        try {
+            FileLock fileLock = lockChannel.tryLock();
+            if (fileLock == null) {
+                closeChannelQuietly(lockChannel, null);
+                throw new IOException("WAL directory is already locked by another process: " + directory);
+            }
+            return new DirectoryLock(lockChannel, fileLock);
+        } catch (OverlappingFileLockException e) {
+            closeChannelQuietly(lockChannel, e);
+            throw new IOException("WAL directory is already locked: " + directory, e);
+        } catch (IOException | RuntimeException e) {
+            closeChannelQuietly(lockChannel, e);
+            throw e;
+        }
+    }
+
+    private static void closeChannelQuietly(FileChannel channel, Throwable primary) {
+        try {
+            channel.close();
+        } catch (IOException suppressed) {
+            if (primary != null) {
+                primary.addSuppressed(suppressed);
+            }
+        }
+    }
+
+    private static void closeSuppressing(DirectoryLock directoryLock, Throwable primary) {
+        try {
+            directoryLock.close();
+        } catch (IOException suppressed) {
+            primary.addSuppressed(suppressed);
+        }
+    }
+
     private static void closeAllSuppressing(List<LogSegment> segments, Throwable primary) {
         for (LogSegment segment : segments) {
             try {
                 segment.close();
             } catch (IOException suppressed) {
                 primary.addSuppressed(suppressed);
+            }
+        }
+    }
+
+    private record DirectoryLock(FileChannel channel, FileLock fileLock) implements AutoCloseable {
+        @Override
+        public void close() throws IOException {
+            IOException firstError = null;
+            try {
+                if (fileLock.isValid()) {
+                    fileLock.release();
+                }
+            } catch (IOException e) {
+                firstError = e;
+            }
+            try {
+                channel.close();
+            } catch (IOException e) {
+                if (firstError == null) {
+                    firstError = e;
+                } else {
+                    firstError.addSuppressed(e);
+                }
+            }
+            if (firstError != null) {
+                throw firstError;
             }
         }
     }

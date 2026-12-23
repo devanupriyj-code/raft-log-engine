@@ -523,6 +523,44 @@ class SegmentedWalTest {
                 .isInstanceOf(IllegalStateException.class);
     }
 
+    @Test
+    void preventsConcurrentOpenOnSameDirectoryAndReleasesLockOnClose() throws IOException {
+        Path walDir = tempDir.resolve("locked-wal");
+        LogEntry e1 = entry(1L, 1L, "locked-write");
+
+        try (SegmentedWal first = SegmentedWal.open(walDir)) {
+            assertThat(Files.exists(walDir.resolve(SegmentedWal.LOCK_FILE_NAME))).isTrue();
+
+            assertThatThrownBy(() -> SegmentedWal.open(walDir))
+                    .isInstanceOf(IOException.class)
+                    .hasMessageContaining("already locked");
+
+            first.append(e1);
+        }
+
+        // Once closed, reopening the same directory must succeed cleanly
+        try (SegmentedWal reopened = SegmentedWal.open(walDir)) {
+            assertThat(reopened.read(1L)).contains(e1);
+        }
+    }
+
+    @Test
+    void releasesDirectoryLockWhenOpenFails() throws IOException {
+        Path walDir = tempDir.resolve("failed-open-lock");
+        Files.createDirectories(walDir);
+        Path badFile = walDir.resolve("malformed.wal");
+        Files.createFile(badFile);
+
+        assertThatThrownBy(() -> SegmentedWal.open(walDir))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        // Removing the malformed file allows open() to succeed, proving LOCK was released
+        Files.delete(badFile);
+        try (SegmentedWal wal = SegmentedWal.open(walDir)) {
+            assertThat(wal.append(entry(1L, 1L, "recovered-after-failed-open"))).isEqualTo(1L);
+        }
+    }
+
     private static LogEntry entry(long term, long index, String payload) {
         return new LogEntry(term, index, payload.getBytes(StandardCharsets.UTF_8));
     }
