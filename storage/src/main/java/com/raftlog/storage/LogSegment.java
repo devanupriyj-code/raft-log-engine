@@ -118,6 +118,22 @@ public final class LogSegment implements AutoCloseable {
                 StandardOpenOption.WRITE
         );
 
+        return openWithChannel(path, baseIndex, channel, allowTailTruncation);
+    }
+
+    /**
+     * Package-private entry point allowing tests to inject a custom {@link FileChannel}
+     * (e.g., to simulate partial writes or {@code fsync} failures).
+     */
+    static LogSegment openWithChannel(
+            Path path, long baseIndex, FileChannel channel, boolean allowTailTruncation)
+            throws IOException {
+        Objects.requireNonNull(path, "path must not be null");
+        Objects.requireNonNull(channel, "channel must not be null");
+        if (baseIndex < 1) {
+            throw new IllegalArgumentException("baseIndex must be >= 1, got: " + baseIndex);
+        }
+
         LogSegment segment = new LogSegment(path, baseIndex, channel);
         try {
             segment.recover(allowTailTruncation);
@@ -157,9 +173,14 @@ public final class LogSegment implements AutoCloseable {
         int frameSize = encoded.remaining();
         long entryOffset = writePosition;
 
-        writeFully(channel, encoded, entryOffset);
-        if (sync) {
-            channel.force(true);
+        try {
+            writeFully(channel, encoded, entryOffset);
+            if (sync) {
+                channel.force(true);
+            }
+        } catch (IOException e) {
+            rollbackWrite(entryOffset, e);
+            throw e;
         }
 
         recordOffset(entryOffset);
@@ -208,9 +229,15 @@ public final class LogSegment implements AutoCloseable {
         }
         batchBuffer.flip();
 
-        writeFully(channel, batchBuffer, writePosition);
-        if (sync) {
-            channel.force(true);
+        long batchOffset = writePosition;
+        try {
+            writeFully(channel, batchBuffer, batchOffset);
+            if (sync) {
+                channel.force(true);
+            }
+        } catch (IOException e) {
+            rollbackWrite(batchOffset, e);
+            throw e;
         }
 
         for (long offset : newOffsets) {
@@ -486,6 +513,16 @@ public final class LogSegment implements AutoCloseable {
         channel.truncate(validOffset);
         channel.force(true);
         recoveredTruncatedBytes = originalFileSize - validOffset;
+    }
+
+    private void rollbackWrite(long targetSize, IOException primary) {
+        try {
+            if (channel.size() > targetSize) {
+                channel.truncate(targetSize);
+            }
+        } catch (IOException suppressed) {
+            primary.addSuppressed(suppressed);
+        }
     }
 
     private void recordOffset(long offset) {

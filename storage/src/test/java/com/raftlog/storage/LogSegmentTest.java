@@ -6,7 +6,11 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.MappedByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.ReadableByteChannel;
+import java.nio.channels.WritableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -349,6 +353,206 @@ class LogSegmentTest {
                 .isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(() -> segment.read(1L))
                 .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void truncatesPartialBytesOnAppendWriteFailureAndRemainsWritable() throws IOException {
+        Path segPath = tempDir.resolve(LogSegment.fileName(1L));
+        FileChannel raw = FileChannel.open(segPath,
+                StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
+        FaultInjectingFileChannel faulty = new FaultInjectingFileChannel(raw);
+
+        LogEntry e1 = entry(1L, 1L, "committed-entry");
+        long validSizeAfterE1;
+
+        try (LogSegment segment = LogSegment.openWithChannel(segPath, 1L, faulty, true)) {
+            segment.append(e1, true);
+            validSizeAfterE1 = segment.sizeBytes();
+
+            // Write 12 partial bytes of a much larger entry, then simulate ENOSPC
+            faulty.failNextWriteAfterBytes = 12;
+            LogEntry bigFailed = entry(2L, 2L, "very-long-payload-that-fails-mid-write-with-enospc");
+            assertThatThrownBy(() -> segment.append(bigFailed, true))
+                    .isInstanceOf(IOException.class)
+                    .hasMessageContaining("Simulated write failure");
+
+            // File must be truncated back to validSizeAfterE1 with no leftover partial bytes
+            assertThat(Files.size(segPath)).isEqualTo(validSizeAfterE1);
+            assertThat(segment.entryCount()).isEqualTo(1);
+            assertThat(segment.lastIndex()).isEqualTo(1L);
+            assertThat(segment.lastTerm()).isEqualTo(1L);
+
+            // Subsequent shorter entry must write cleanly with no trailing garbage
+            LogEntry e2 = entry(2L, 2L, "ok");
+            segment.append(e2, true);
+            assertThat(segment.read(2L)).contains(e2);
+        }
+
+        // Strict sealed reopen proves zero trailing partial bytes remain on disk
+        try (LogSegment reopened = LogSegment.open(segPath, 1L, false)) {
+            assertThat(reopened.entryCount()).isEqualTo(2);
+            assertThat(reopened.recoveredTruncatedBytes()).isZero();
+            assertThat(reopened.read(1L)).contains(e1);
+            assertThat(reopened.read(2L)).contains(entry(2L, 2L, "ok"));
+        }
+    }
+
+    @Test
+    void truncatesWrittenBytesOnAppendBatchSyncFailureAndAttachesSuppressedErrors() throws IOException {
+        Path segPath = tempDir.resolve(LogSegment.fileName(1L));
+        FileChannel raw = FileChannel.open(segPath,
+                StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
+        FaultInjectingFileChannel faulty = new FaultInjectingFileChannel(raw);
+
+        LogEntry e1 = entry(1L, 1L, "initial");
+        long validSizeAfterE1;
+
+        try (LogSegment segment = LogSegment.openWithChannel(segPath, 1L, faulty, true)) {
+            segment.append(e1, true);
+            validSizeAfterE1 = segment.sizeBytes();
+
+            // Let batch write complete, then fail fsync
+            faulty.failNextForce = true;
+            List<LogEntry> failedBatch = List.of(
+                    entry(1L, 2L, "batch-two"),
+                    entry(1L, 3L, "batch-three"));
+            assertThatThrownBy(() -> segment.appendBatch(failedBatch, true))
+                    .isInstanceOf(IOException.class)
+                    .hasMessageContaining("Simulated force failure");
+
+            assertThat(Files.size(segPath)).isEqualTo(validSizeAfterE1);
+            assertThat(segment.entryCount()).isEqualTo(1);
+            assertThat(segment.lastIndex()).isEqualTo(1L);
+
+            // If rollback truncate also fails, secondary IOException is attached as suppressed
+            faulty.failNextForce = true;
+            faulty.failNextTruncate = true;
+            assertThatThrownBy(() -> segment.append(entry(1L, 2L, "double-fault"), true))
+                    .isInstanceOf(IOException.class)
+                    .hasMessageContaining("Simulated force failure")
+                    .satisfies(ex -> {
+                        assertThat(ex.getSuppressed()).hasSize(1);
+                        assertThat(ex.getSuppressed()[0])
+                                .isInstanceOf(IOException.class)
+                                .hasMessageContaining("Simulated truncate failure");
+                    });
+        }
+    }
+
+    private static final class FaultInjectingFileChannel extends FileChannel {
+        private final FileChannel delegate;
+        int failNextWriteAfterBytes = -1;
+        boolean failNextForce;
+        boolean failNextTruncate;
+
+        private FaultInjectingFileChannel(FileChannel delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public int write(ByteBuffer src, long position) throws IOException {
+            if (failNextWriteAfterBytes >= 0) {
+                int toWrite = Math.min(failNextWriteAfterBytes, src.remaining());
+                failNextWriteAfterBytes = -1;
+                if (toWrite > 0) {
+                    ByteBuffer partial = src.slice(src.position(), toWrite);
+                    delegate.write(partial, position);
+                    src.position(src.position() + toWrite);
+                }
+                throw new IOException("Simulated write failure (ENOSPC)");
+            }
+            return delegate.write(src, position);
+        }
+
+        @Override
+        public void force(boolean metaData) throws IOException {
+            if (failNextForce) {
+                failNextForce = false;
+                throw new IOException("Simulated force failure");
+            }
+            delegate.force(metaData);
+        }
+
+        @Override
+        public FileChannel truncate(long size) throws IOException {
+            if (failNextTruncate) {
+                failNextTruncate = false;
+                throw new IOException("Simulated truncate failure");
+            }
+            delegate.truncate(size);
+            return this;
+        }
+
+        @Override
+        public int read(ByteBuffer dst) throws IOException {
+            return delegate.read(dst);
+        }
+
+        @Override
+        public long read(ByteBuffer[] dsts, int offset, int length) throws IOException {
+            return delegate.read(dsts, offset, length);
+        }
+
+        @Override
+        public int write(ByteBuffer src) throws IOException {
+            return delegate.write(src);
+        }
+
+        @Override
+        public long write(ByteBuffer[] srcs, int offset, int length) throws IOException {
+            return delegate.write(srcs, offset, length);
+        }
+
+        @Override
+        public long position() throws IOException {
+            return delegate.position();
+        }
+
+        @Override
+        public FileChannel position(long newPosition) throws IOException {
+            delegate.position(newPosition);
+            return this;
+        }
+
+        @Override
+        public long size() throws IOException {
+            return delegate.size();
+        }
+
+        @Override
+        public long transferTo(long position, long count, WritableByteChannel target) throws IOException {
+            return delegate.transferTo(position, count, target);
+        }
+
+        @Override
+        public long transferFrom(ReadableByteChannel src, long position, long count) throws IOException {
+            return delegate.transferFrom(src, position, count);
+        }
+
+        @Override
+        public int read(ByteBuffer dst, long position) throws IOException {
+            return delegate.read(dst, position);
+        }
+
+        @Override
+        public MappedByteBuffer map(MapMode mode, long position, long size) throws IOException {
+            return delegate.map(mode, position, size);
+        }
+
+        @Override
+        public FileLock lock(long position, long size, boolean shared) throws IOException {
+            return delegate.lock(position, size, shared);
+        }
+
+        @Override
+        public FileLock tryLock(long position, long size, boolean shared) throws IOException {
+            return delegate.tryLock(position, size, shared);
+        }
+
+        @Override
+        protected void implCloseChannel() throws IOException {
+            delegate.close();
+        }
     }
 
     private static LogEntry entry(long term, long index, String payload) {
