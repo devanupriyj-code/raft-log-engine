@@ -67,6 +67,7 @@ class LogBrokerTest {
             long idx2 = offset2.get();
 
             assertThat(broker1.highWatermark()).isGreaterThanOrEqualTo(idx2);
+            assertThat(n3.commitIndex()).isEqualTo(idx2);
             assertThat(broker1.read(idx1)).map(LogEntry::payload).contains(bytes("event-1"));
             assertThat(broker1.read(idx2)).map(LogEntry::payload).contains(bytes("event-2"));
             assertThat(broker1.readRange(idx1, idx2))
@@ -99,6 +100,7 @@ class LogBrokerTest {
 
             n1.startElection();
             n1.sendHeartbeats();
+            assertThat(n3.leaderId()).contains("n1");
 
             assertThatThrownBy(() -> followerBroker.append(bytes("rejected")).get())
                     .isInstanceOf(ExecutionException.class)
@@ -135,6 +137,7 @@ class LogBrokerTest {
             long idx2 = second.get();
 
             assertThat(broker2.leaderId()).contains("n2");
+            assertThat(n3.commitIndex()).isEqualTo(idx2);
             assertThat(broker2.read(idx1)).map(LogEntry::payload).contains(bytes("before-failover"));
             assertThat(broker2.read(idx2)).map(LogEntry::payload).contains(bytes("after-failover"));
         }

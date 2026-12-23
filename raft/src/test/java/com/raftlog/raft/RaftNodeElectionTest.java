@@ -154,6 +154,8 @@ class RaftNodeElectionTest {
             assertThat(n1.currentTerm()).isEqualTo(5L);
             assertThat(n1.leaderId()).contains("n2");
             assertThat(n1.votedFor()).isEmpty();
+            assertThat(n2.role()).isEqualTo(RaftRole.FOLLOWER);
+            assertThat(n3.role()).isEqualTo(RaftRole.FOLLOWER);
         }
     }
 

@@ -75,6 +75,7 @@ class RaftNodeReplicationTest {
 
             n1.startElection();
             n1.sendHeartbeats();
+            assertThat(n3.leaderId()).contains("n1");
 
             CompletableFuture<Long> rejected = n2.propose(bytes("from-client"));
             assertThatThrownBy(rejected::get)
@@ -235,6 +236,8 @@ class RaftNodeReplicationTest {
             assertThat(term2Future.isDone()).isTrue();
             assertThat(n1.commitIndex()).isGreaterThanOrEqualTo(2L);
             assertThat(n1.readCommitted(1L)).contains(new LogEntry(1L, 1L, bytes("old-term-1")));
+            assertThat(n2.currentTerm()).isEqualTo(2L);
+            assertThat(n3.currentTerm()).isZero();
         }
     }
 
