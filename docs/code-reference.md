@@ -449,19 +449,45 @@ Client-facing facade over `RaftNode` enforcing committed-only read visibility (`
 
 ---
 
-## 6. Test Suite Index
+## 6. Phase 3 Additions Reference
 
-| Module | Test Class | Tests | Focus |
-| :--- | :--- | :---: | :--- |
-| `storage` | `LogEntryTest` | 4 | Defensive payload cloning, byte-array value equality, empty no-op payload, argument validation. |
-| `storage` | `RecordCodecTest` | 21 | Big-Endian wire layout, streaming encode/decode, single-bit-flip CRC detection, truncated headers/bodies, invalid lengths/metadata. |
-| `storage` | `LogSegmentTest` | 13 | Canonical filenames, reopen persistence, atomic batching, offset-array growth, `truncateFrom`, torn-tail recovery, fail-fast on sealed/mid-segment/gap/post-open corruption. |
-| `storage` | `SegmentedWalTest` | 15 | Multi-segment rollover, oversized entry in empty segment, cross-segment reads & `truncateSuffix`, empty post-rollover tail recovery, concurrent readers/writer. |
-| `storage` | `SegmentedWalCrashRecoveryTest` | 19 | Exhaustive byte-by-byte torn cuts, every-offset final-frame bit-flips, zero-filled tails, corrupt lengths, rollover crashes, idempotent recovery, 40-cycle deterministic chaos loop. |
-| `raft` | `RaftStateStoreTest` | 3 | Initial state, atomic `currentTerm`/`votedFor` persistence across restarts, corruption rejection. |
-| `raft` | `RaftNodeElectionTest` | 6 | Quorum election, vote-once-per-term, Raft §5.4.1 log up-to-date check, isolated candidate, leader step-down, durable vote persistence. |
-| `raft` | `RaftNodeReplicationTest` | 6 | Quorum replication & ordered state machine apply, `NotLeaderException`, suffix conflict truncation, `prevLog` checks, partition healing, Raft §5.4.2 commit safety. |
-| `transport` | `GrpcRaftTransportTest` | 2 | Live loopback gRPC `RequestVote` & `AppendEntries` round-trip (binary/empty payloads), unreachable/unknown peer failure. |
-| `broker` | `LogBrokerTest` | 3 | Leader append, `highWatermark` read isolation, follower `NotLeaderException` hint, failover history. |
-| `broker` | `ClusterEndToEndTest` | 1 | Live 3-node gRPC + Raft + WAL + Broker cluster with real timers: automatic election, gRPC replication, leader kill, failover, committed reads. |
-| **Total** | **11 test suites** | **93** | **All passing under `-Xlint:all -Werror`** |
+### `storage` Compaction & Locking Additions
+- **`SegmentedWal.LOCK_FILE_NAME` (`"LOCK"`):** Exclusive `FileLock` acquired in `open()` and released in `close()` / error paths.
+- **`SegmentedWal.open(Path, long, boolean, long expectedFirstIndex)`:** Validates first discovered segment matches `expectedFirstIndex` (default `1L`).
+- **`LogSegment.rollbackWrite(long targetSize, IOException primary)`:** Truncates partially written/unsynced bytes on `IOException` during `append()` or `appendBatch()`.
+- **`WriteAheadLog.truncatePrefix(long upToIndexInclusive)`:** Deletes sealed prefix segments `<= upToIndexInclusive` (and creates a fresh empty active segment at `upToIndexInclusive + 1` when compacting through `lastIndex`).
+- **`WriteAheadLog.resetToIndex(long nextBaseIndex)`:** Replaces all segments with a fresh empty segment at `nextBaseIndex` when a follower installs a snapshot ahead of its log.
+
+### `raft` & `transport` Snapshot Additions
+- **`Snapshot(long lastIncludedIndex, long lastIncludedTerm, byte[] data)`:** Immutable defensively copied snapshot record.
+- **`SnapshotStore` / `FileSnapshotStore`:** Atomic CRC32-protected snapshot persistence (`magic 0x5246534E`, temp write + `fsync` + `ATOMIC_MOVE` + dir sync).
+- **`SnapshotStateMachine extends StateMachine`:** Adds `byte[] takeSnapshot()` and `void restoreSnapshot(byte[] data)`.
+- **`InstallSnapshotRequest` / `InstallSnapshotResponse`:** Domain records and corresponding `RaftService.InstallSnapshot` gRPC RPC in `raft.proto`, `GrpcRaftServer`, and `GrpcRaftTransport`.
+- **`RaftNode` additions:** `takeSnapshot()`, `handleInstallSnapshot()`, automatic `InstallSnapshot` dispatch in `sendHeartbeats()`, `lastLogIndex()`, `lastLogTerm()`, `nextHeartbeatNanos` cadence tracking, `AppendEntries` contiguity validation, and `maxAppendEntriesCount`/`maxAppendEntriesBytes` batch capping in `RaftConfig`.
+
+### `broker` Cluster Server (`RaftHttpServer`, `RaftNodeServerMain`)
+- **`RaftHttpServer`:** JDK 21 virtual-thread `HttpServer` exposing `GET /health`, `GET /status`, `POST /append` (`503` + `X-Raft-Leader` hint on followers), and `GET /read/{offset}`.
+- **`RaftNodeServerMain`:** Environment-driven cluster node launcher (`NODE_ID`, `RAFT_PORT`, `HTTP_PORT`, `DATA_DIR`, `PEERS`) packaged into `broker/target/raft-node-server.jar` for `Dockerfile` & `docker-compose.yml`.
+
+### `chaos` Module (`com.raftlog.chaos`)
+- **`ChaosConfig(int nodeCount, long seed, double dropRate, double duplicateOrReorderRate, int simulationSteps)`**
+- **`ChaosReport(...)`:** Deterministic run metrics and violation counters (`electionSafetyViolations`, `logMatchingViolations`, `stateMachineSafetyViolations`).
+- **`ChaosCluster`:** Seeded single-thread deterministic fault-injection cluster (`create`, `runFaultSimulation`, `healAllFaults`, `stabilizeAndVerifyConvergence`, `activeLeaderCount`, `committedCount`, `allNodesHaveIdenticalAppliedLogs`, `close`).
+
+### `bench` Module (`com.raftlog.bench`)
+- **`RecordCodecBenchmark`:** JMH throughput benchmark for `RecordCodec.encodeInto` and `RecordCodec.decode`.
+- **`SegmentedWalBenchmark`:** JMH benchmark comparing single `fsync`, non-synced append, batched `appendBatch` (amortized `fsync`), and multi-segment random point reads.
+
+---
+
+## 7. Test Suite Index
+
+| Module | Test Suites | Tests | Focus |
+| :--- | :---: | :---: | :--- |
+| `storage` | 6 (`LogEntryTest`, `LogSegmentTest`, `RecordCodecTest`, `SegmentedWalTest`, `SegmentedWalCrashRecoveryTest`, `SegmentedWalCompactionTest`) | 81 | Framing, CRC32, rollover, `LOCK`, write rollback, prefix validation, compaction, exhaustive crash recovery. |
+| `raft` | 5 (`RaftStateStoreTest`, `RaftNodeElectionTest`, `RaftNodeReplicationTest`, `SnapshotStoreTest`, `RaftSnapshotTest`) | 23 | Hard-state, elections, heartbeat cadence, contiguity & batch capping, replication, §5.4.2 safety, snapshots & `InstallSnapshot`. |
+| `transport` | 1 (`GrpcRaftTransportTest`) | 2 | Loopback gRPC `RequestVote` & `AppendEntries` round-trip and unreachable peer errors. |
+| `broker` | 3 (`LogBrokerTest`, `ClusterEndToEndTest`, `RaftHttpServerTest`) | 6 | `LogBroker` high-watermark reads, live 3-node gRPC failover, and HTTP API endpoints. |
+| `chaos` | 1 (`RaftChaosSimulatorTest`) | 2 | Seeded 5-node fault-injection safety & deterministic reproducibility. |
+| `bench` | 1 (`BenchSmokeTest`) | 2 | JMH benchmark smoke verification. |
+| **Total** | **17 test suites** | **116** | **All passing under `-Xlint:all -Werror`** |

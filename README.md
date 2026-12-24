@@ -71,10 +71,12 @@ flowchart TB
 
 | Module | Package | Runtime Dependencies | Role |
 | :--- | :--- | :--- | :--- |
-| **`storage`** | `com.raftlog.storage` | None (Pure Java 21 NIO) | Segmented Write-Ahead Log with binary CRC32 framing, `fsync`, O(1) offset lookup, `LOCK` file protection, suffix truncation, and crash recovery. |
-| **`raft`** | `com.raftlog.raft` | `storage` | Core Raft consensus state machine: atomic hard-state store, leader election, log replication, conflict truncation, §5.4.2 commit rule, and ordered state machine apply. |
-| **`transport`** | `com.raftlog.transport` | `raft`, gRPC, Protobuf | Non-blocking gRPC + Protobuf peer-to-peer RPC client and server for `RequestVote` and `AppendEntries`. |
-| **`broker`** | `com.raftlog.broker` | `raft` | Client-facing append/read facade enforcing committed-only visibility (`highWatermark`) and returning leader hints on non-leader nodes. |
+| **`storage`** | `com.raftlog.storage` | None (Pure Java 21 NIO) | Segmented Write-Ahead Log with binary CRC32 framing, `fsync`, O(1) offset lookup, `LOCK` file protection, suffix truncation, prefix compaction, and crash recovery. |
+| **`raft`** | `com.raftlog.raft` | `storage` | Core Raft consensus state machine: atomic hard-state & snapshot stores, leader election, log replication, conflict truncation, §5.4.2 commit rule, `InstallSnapshot`, and ordered state machine apply. |
+| **`transport`** | `com.raftlog.transport` | `raft`, gRPC, Protobuf | Non-blocking gRPC + Protobuf peer-to-peer RPC client and server for `RequestVote`, `AppendEntries`, and `InstallSnapshot`. |
+| **`broker`** | `com.raftlog.broker` | `raft`, `transport` | Client-facing `LogBroker`, zero-dependency HTTP API (`RaftHttpServer`), and runnable cluster node entrypoint (`RaftNodeServerMain`). |
+| **`chaos`** | `com.raftlog.chaos` | `raft` | Seeded deterministic fault-injection simulator verifying Raft Election Safety, Log Matching, and State Machine Safety under partitions, drops, reordering, and restarts. |
+| **`bench`** | `com.raftlog.bench` | `storage`, JMH | JMH throughput & `fsync` latency benchmarks (with optional `-prof jfr`) for `RecordCodec` and `SegmentedWal`. |
 
 ---
 
@@ -201,30 +203,18 @@ sequenceDiagram
 ```text
 raft-log-engine/
 ├── pom.xml                                  # Parent Maven reactor (Java 21, -Xlint:all -Werror)
+├── Dockerfile                               # Multi-stage JDK 21 build -> Alpine JRE 21 runtime
+├── docker-compose.yml                       # 3-node Raft cluster with persistent volumes & healthchecks
+├── .github/workflows/ci.yml                 # GitHub Actions CI running mvn test on JDK 21
 ├── docs/
 │   ├── design.md                            # Phase 1 storage & crash-recovery design document
 │   └── code-reference.md                    # Complete class, schema, and function reference
-├── storage/                                 # Phase 1: Pure Java NIO segmented WAL
-│   ├── pom.xml
-│   └── src/
-│       ├── main/java/com/raftlog/storage/   # LogEntry, RecordCodec, LogSegment, WriteAheadLog, SegmentedWal
-│       └── test/java/com/raftlog/storage/   # Unit + exhaustive crash-simulation tests
-├── raft/                                    # Phase 2: Raft consensus engine & durable hard-state
-│   ├── pom.xml
-│   └── src/
-│       ├── main/java/com/raftlog/raft/      # RaftNode, FileRaftStateStore, RaftConfig, RPC records
-│       └── test/java/com/raftlog/raft/      # Hard-state, election, replication, & partition tests
-├── transport/                               # Phase 2: gRPC + Protobuf peer transport
-│   ├── pom.xml
-│   └── src/
-│       ├── main/proto/raft.proto            # RaftService Protobuf schema
-│       ├── main/java/com/raftlog/transport/ # GrpcRaftServer, GrpcRaftTransport
-│       └── test/java/com/raftlog/transport/ # Loopback gRPC integration tests
-└── broker/                                  # Phase 2: Client log broker & live cluster E2E tests
-    ├── pom.xml
-    └── src/
-        ├── main/java/com/raftlog/broker/    # LogBroker
-        └── test/java/com/raftlog/broker/    # Broker tests + live 3-node gRPC ClusterEndToEndTest
+├── storage/                                 # Phase 1 & 3: Pure Java NIO segmented WAL + prefix compaction
+├── raft/                                    # Phase 2 & 3: Raft consensus, hard-state, snapshots, InstallSnapshot
+├── transport/                               # Phase 2 & 3: gRPC + Protobuf peer transport
+├── broker/                                  # Phase 2 & 3: LogBroker, RaftHttpServer, RaftNodeServerMain
+├── chaos/                                   # Phase 3: Seeded deterministic fault-injection simulator
+└── bench/                                   # Phase 3: JMH throughput & fsync latency benchmarks
 ```
 
 ---
@@ -270,33 +260,51 @@ try (LogBroker broker = new LogBroker(raftNode)) {
 ```
 For a full 3-node gRPC cluster bootstrap example (server startup, peer wiring, leader election, and failover), see [ClusterEndToEndTest.java](broker/src/test/java/com/raftlog/broker/ClusterEndToEndTest.java).
 
+### Run a Live 3-Node Cluster with Docker Compose
+```bash
+docker compose up --build
+```
+Once healthy, inspect status, append to the leader, and read committed entries:
+```bash
+curl -s http://localhost:8081/health
+curl -s -X POST --data "hello-raft" http://localhost:8081/append
+curl -s -i http://localhost:8081/read/1
+```
+*(If a `POST /append` hits a follower, it returns `503 Service Unavailable` with an `X-Raft-Leader` header pointing to the active leader.)*
+
+### Run JMH Benchmarks (with Optional JFR Profiling)
+```bash
+mvn -pl bench -am -DskipTests package
+java -jar bench/target/benchmarks.jar RecordCodecBenchmark
+java -jar bench/target/benchmarks.jar SegmentedWalBenchmark -prof jfr
+```
+
 ---
 
 ## Testing & Crash-Simulation Coverage
 
-All **98 automated tests** across **11 test suites** compile cleanly under `-Xlint:all -Werror`:
+All **116 automated tests** across **17 test suites** and **6 modules** compile cleanly under `-Xlint:all -Werror`:
 
 | Module | Suites | Tests | What Is Verified |
 | :--- | :---: | :---: | :--- |
-| **`storage`** | 5 | **77** | Binary wire layout, defensive copies, single-bit-flip detection, segment rollover, O(1)/O(log S) reads, directory `LOCK` enforcement, write-failure rollback truncation, missing prefix detection, exhaustive byte-by-byte torn-write recovery, zero-filled tails, and a 40-cycle deterministic crash/truncate/restart chaos loop. |
-| **`raft`** | 3 | **15** | Atomic `FileRaftStateStore` persistence & corruption rejection, quorum elections, vote-once-per-term, Raft §5.4.1 log up-to-date check, leader step-down, log conflict suffix truncation, network partition healing, and Raft §5.4.2 current-term commit safety. |
+| **`storage`** | 6 | **81** | Binary wire layout, defensive copies, single-bit-flip detection, segment rollover, O(1)/O(log S) reads, directory `LOCK`, write-failure rollback, missing prefix detection, prefix compaction (`truncatePrefix`), exhaustive byte-by-byte torn-write recovery, zero-filled tails, and a 40-cycle crash/truncate/restart loop. |
+| **`raft`** | 5 | **23** | Atomic `FileRaftStateStore` & `FileSnapshotStore` persistence, quorum elections, Raft §5.4.1 up-to-date check, heartbeat interval cadence, `AppendEntries` contiguity & count/byte batch capping, conflict truncation, partition healing, Raft §5.4.2 commit safety, and `InstallSnapshot` catch-up. |
 | **`transport`** | 1 | **2** | Live loopback gRPC `RequestVote` and `AppendEntries` round-trip (empty no-op and full 0–255 binary payloads) and unreachable/unknown peer failure handling. |
-| **`broker`** | 2 | **4** | Committed-only `highWatermark` read isolation, follower `NotLeaderException` with leader hint, failover history preservation, and a live 3-node TCP gRPC cluster test (`ClusterEndToEndTest`) verifying automatic election, replication, leader kill, and failover. |
+| **`broker`** | 3 | **6** | Committed-only `highWatermark` isolation, follower `NotLeaderException` hint, failover history, live 3-node gRPC cluster E2E failover, and `RaftHttpServer` HTTP endpoint integration tests. |
+| **`chaos`** | 1 | **2** | Seeded 5-node deterministic fault-injection simulation (partitions, drops, reordering/duplication, node restarts) asserting zero Election Safety, Log Matching, and State Machine Safety violations plus bit-for-bit seed reproducibility. |
+| **`bench`** | 1 | **2** | Smoke verification of `RecordCodecBenchmark` and `SegmentedWalBenchmark` harnesses. |
 
 ---
 
 ## Project Roadmap
 
 - **Phase 1 — Crash-Safe Segmented WAL (`storage`):** *Complete*
-  - Binary CRC32 codec, single-file `LogSegment`, multi-segment `SegmentedWal` with rollover & `LOCK` file, write-failure rollback, missing prefix validation, and exhaustive crash-simulation test suite.
+  - Binary CRC32 codec, single-file `LogSegment`, multi-segment `SegmentedWal` with rollover & `LOCK` file, write-failure rollback, missing prefix validation, prefix compaction, and exhaustive crash-simulation tests.
 - **Phase 2 — Multi-Node Raft Consensus, Transport & Broker (`raft`, `transport`, `broker`):** *Complete*
-  - Atomic hard-state store, leader election, log replication & conflict truncation, gRPC + Protobuf transport, `LogBroker` client API, and live 3-node gRPC cluster E2E tests.
-  - Remaining Phase 1–2 hardening & performance items are tracked in [GitHub Issues](https://github.com/devanupriyj-code/raft-log-engine/issues).
-- **Phase 3 — Production Hardening, Compaction & Operations:** *Planned*
-  - Log compaction & snapshots (`truncatePrefix`, `SnapshotStore`, `InstallSnapshot` RPC).
-  - Deterministic chaos testing module (`chaos`).
-  - JMH / JFR benchmarks & group-commit batching (`bench`).
-  - Executable cluster server, Docker Compose 3-node setup, and GitHub Actions CI.
+  - Atomic hard-state store, leader election, log replication & conflict truncation, capped `AppendEntries` batching, gRPC + Protobuf transport, `LogBroker` client API, and live 3-node gRPC cluster E2E tests.
+- **Phase 3 — Compaction, Chaos Testing, Benchmarks, Docker & CI (`chaos`, `bench`, Docker, CI):** *Complete*
+  - WAL prefix compaction (`truncatePrefix`), durable snapshots (`FileSnapshotStore`), `InstallSnapshot` gRPC RPC, seeded deterministic `chaos` simulator, JMH/JFR `bench` module, runnable HTTP/gRPC cluster server (`Dockerfile` + `docker-compose.yml`), and GitHub Actions CI.
+- **Beyond Phase 3 (Production Hardening Backlog):** Tracked in [GitHub Issues](https://github.com/devanupriyj-code/raft-log-engine/issues) (Pre-Vote, dynamic membership changes, linearizable `ReadIndex`, leader transfer, chunked snapshot streaming, group-commit batching, Micrometer/Prometheus metrics).
 
 ---
 
