@@ -2,12 +2,16 @@ package com.raftlog.transport;
 
 import com.raftlog.raft.AppendEntriesRequest;
 import com.raftlog.raft.AppendEntriesResponse;
+import com.raftlog.raft.InstallSnapshotRequest;
+import com.raftlog.raft.InstallSnapshotResponse;
 import com.raftlog.raft.RaftRpcHandler;
 import com.raftlog.raft.RequestVoteRequest;
 import com.raftlog.raft.RequestVoteResponse;
 import com.raftlog.storage.LogEntry;
 import com.raftlog.transport.proto.AppendEntriesRpcRequest;
 import com.raftlog.transport.proto.AppendEntriesRpcResponse;
+import com.raftlog.transport.proto.InstallSnapshotRpcRequest;
+import com.raftlog.transport.proto.InstallSnapshotRpcResponse;
 import com.raftlog.transport.proto.LogEntryProto;
 import com.raftlog.transport.proto.RaftServiceGrpc;
 import com.raftlog.transport.proto.RequestVoteRpcRequest;
@@ -134,6 +138,29 @@ public final class GrpcRaftServer implements AutoCloseable {
                         .setTerm(domainResp.term())
                         .setSuccess(domainResp.success())
                         .setMatchIndex(domainResp.matchIndex())
+                        .build();
+                responseObserver.onNext(rpcResp);
+                responseObserver.onCompleted();
+            } catch (RuntimeException e) {
+                responseObserver.onError(Status.INTERNAL.withDescription(e.getMessage()).withCause(e).asRuntimeException());
+            }
+        }
+
+        @Override
+        public void installSnapshot(
+                InstallSnapshotRpcRequest req,
+                StreamObserver<InstallSnapshotRpcResponse> responseObserver) {
+            try {
+                InstallSnapshotRequest domainReq = new InstallSnapshotRequest(
+                        req.getTerm(),
+                        req.getLeaderId(),
+                        req.getLastIncludedIndex(),
+                        req.getLastIncludedTerm(),
+                        req.getData().toByteArray());
+                InstallSnapshotResponse domainResp = handler.handleInstallSnapshot(domainReq);
+                InstallSnapshotRpcResponse rpcResp = InstallSnapshotRpcResponse.newBuilder()
+                        .setTerm(domainResp.term())
+                        .setAccepted(domainResp.accepted())
                         .build();
                 responseObserver.onNext(rpcResp);
                 responseObserver.onCompleted();

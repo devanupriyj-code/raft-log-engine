@@ -12,6 +12,12 @@ public interface RaftTransport extends AutoCloseable {
 
     CompletableFuture<AppendEntriesResponse> sendAppendEntries(String peerId, AppendEntriesRequest request);
 
+    default CompletableFuture<InstallSnapshotResponse> sendInstallSnapshot(
+            String peerId, InstallSnapshotRequest request) {
+        return CompletableFuture.failedFuture(
+                new UnsupportedOperationException("InstallSnapshot not supported by this transport"));
+    }
+
     @Override
     void close() throws IOException;
 }

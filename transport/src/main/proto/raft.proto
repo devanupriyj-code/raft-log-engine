@@ -9,6 +9,7 @@ option java_outer_classname = "RaftProto";
 service RaftService {
   rpc RequestVote (RequestVoteRpcRequest) returns (RequestVoteRpcResponse);
   rpc AppendEntries (AppendEntriesRpcRequest) returns (AppendEntriesRpcResponse);
+  rpc InstallSnapshot (InstallSnapshotRpcRequest) returns (InstallSnapshotRpcResponse);
 }
 
 message LogEntryProto {
@@ -42,4 +43,17 @@ message AppendEntriesRpcResponse {
   int64 term = 1;
   bool success = 2;
   int64 match_index = 3;
+}
+
+message InstallSnapshotRpcRequest {
+  int64 term = 1;
+  string leader_id = 2;
+  int64 last_included_index = 3;
+  int64 last_included_term = 4;
+  bytes data = 5;
+}
+
+message InstallSnapshotRpcResponse {
+  int64 term = 1;
+  bool accepted = 2;
 }

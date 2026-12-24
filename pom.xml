@@ -17,7 +17,8 @@
         <module>raft</module>
         <module>transport</module>
         <module>broker</module>
-        <!-- Phase 3+: chaos, bench -->
+        <module>chaos</module>
+        <!-- Phase 3+: bench -->
     </modules>
 
     <properties>

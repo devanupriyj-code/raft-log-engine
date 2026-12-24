@@ -72,6 +72,7 @@ class RaftSnapshotTest {
                 n1.sendHeartbeats();
             }
 
+            assertThat(n2.commitIndex()).isEqualTo(7L);
             assertThat(n3.commitIndex()).isEqualTo(7L);
             assertThat(n3.lastApplied()).isEqualTo(7L);
             assertThat(sm3.snapshotMap()).isEqualTo(sm1.snapshotMap());

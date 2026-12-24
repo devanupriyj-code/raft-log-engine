@@ -57,6 +57,24 @@ public interface WriteAheadLog extends AutoCloseable {
     void truncateSuffix(long fromIndex) throws IOException;
 
     /**
+     * Durably compacts (deletes) sealed prefix segments whose entries are all
+     * {@code <= upToIndexInclusive}. Used after taking a Raft snapshot.
+     *
+     * @param upToIndexInclusive 1-based log index up to which entries are covered by a snapshot
+     * @throws IOException if deleting compacted segment files fails
+     */
+    void truncatePrefix(long upToIndexInclusive) throws IOException;
+
+    /**
+     * Replaces all segments with a fresh empty active segment starting at {@code nextBaseIndex}.
+     * Used when a follower installs a Raft snapshot ahead of its local log.
+     *
+     * @param nextBaseIndex 1-based index of the next entry expected after the snapshot ({@code >= 1})
+     * @throws IOException if deleting old segments or creating the new segment fails
+     */
+    void resetToIndex(long nextBaseIndex) throws IOException;
+
+    /**
      * Returns the first available log index, or {@code 0} if the log is empty.
      */
     long firstIndex();

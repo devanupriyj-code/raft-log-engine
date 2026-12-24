@@ -3,6 +3,8 @@ package com.raftlog.transport;
 import com.google.protobuf.ByteString;
 import com.raftlog.raft.AppendEntriesRequest;
 import com.raftlog.raft.AppendEntriesResponse;
+import com.raftlog.raft.InstallSnapshotRequest;
+import com.raftlog.raft.InstallSnapshotResponse;
 import com.raftlog.raft.PeerAddress;
 import com.raftlog.raft.RaftTransport;
 import com.raftlog.raft.RequestVoteRequest;
@@ -10,6 +12,8 @@ import com.raftlog.raft.RequestVoteResponse;
 import com.raftlog.storage.LogEntry;
 import com.raftlog.transport.proto.AppendEntriesRpcRequest;
 import com.raftlog.transport.proto.AppendEntriesRpcResponse;
+import com.raftlog.transport.proto.InstallSnapshotRpcRequest;
+import com.raftlog.transport.proto.InstallSnapshotRpcResponse;
 import com.raftlog.transport.proto.LogEntryProto;
 import com.raftlog.transport.proto.RaftServiceGrpc;
 import com.raftlog.transport.proto.RequestVoteRpcRequest;
@@ -156,6 +160,55 @@ public final class GrpcRaftTransport implements RaftTransport {
                         if (!future.isDone()) {
                             future.completeExceptionally(
                                     new IllegalStateException("AppendEntries RPC completed without response"));
+                        }
+                    }
+                });
+        return future;
+    }
+
+    @Override
+    public CompletableFuture<InstallSnapshotResponse> sendInstallSnapshot(
+            String peerId, InstallSnapshotRequest request) {
+        Objects.requireNonNull(peerId, "peerId must not be null");
+        Objects.requireNonNull(request, "request must not be null");
+        if (closed) {
+            return CompletableFuture.failedFuture(
+                    new IllegalStateException("GrpcRaftTransport is closed"));
+        }
+
+        PeerChannel peer = peerChannels.get(peerId);
+        if (peer == null) {
+            return CompletableFuture.failedFuture(
+                    new IllegalArgumentException("Unknown peer: " + peerId));
+        }
+
+        InstallSnapshotRpcRequest rpcReq = InstallSnapshotRpcRequest.newBuilder()
+                .setTerm(request.term())
+                .setLeaderId(request.leaderId())
+                .setLastIncludedIndex(request.lastIncludedIndex())
+                .setLastIncludedTerm(request.lastIncludedTerm())
+                .setData(ByteString.copyFrom(request.data()))
+                .build();
+
+        CompletableFuture<InstallSnapshotResponse> future = new CompletableFuture<>();
+        peer.stub()
+                .withDeadlineAfter(rpcTimeoutMillis, TimeUnit.MILLISECONDS)
+                .installSnapshot(rpcReq, new StreamObserver<>() {
+                    @Override
+                    public void onNext(InstallSnapshotRpcResponse value) {
+                        future.complete(new InstallSnapshotResponse(value.getTerm(), value.getAccepted()));
+                    }
+
+                    @Override
+                    public void onError(Throwable t) {
+                        future.completeExceptionally(t);
+                    }
+
+                    @Override
+                    public void onCompleted() {
+                        if (!future.isDone()) {
+                            future.completeExceptionally(
+                                    new IllegalStateException("InstallSnapshot RPC completed without response"));
                         }
                     }
                 });

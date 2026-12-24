@@ -339,6 +339,83 @@ public final class SegmentedWal implements WriteAheadLog {
     }
 
     @Override
+    public void truncatePrefix(long upToIndexInclusive) throws IOException {
+        if (upToIndexInclusive < 1) {
+            throw new IllegalArgumentException(
+                    "upToIndexInclusive must be >= 1, got: " + upToIndexInclusive);
+        }
+
+        lock.writeLock().lock();
+        try {
+            ensureOpen();
+            if (isEmptyLocked() || upToIndexInclusive > lastIndexLocked()) {
+                throw new IllegalArgumentException(
+                        "Cannot compact beyond lastIndex " + lastIndexLocked()
+                                + ", got: " + upToIndexInclusive);
+            }
+            if (upToIndexInclusive < firstIndexLocked()) {
+                return;
+            }
+
+            if (upToIndexInclusive == lastIndexLocked()) {
+                // Create the next empty segment first so a mid-delete crash never leaves zero segments.
+                long nextBase = upToIndexInclusive + 1;
+                Path nextPath = directory.resolve(LogSegment.fileName(nextBase));
+                LogSegment fresh = LogSegment.open(nextPath, nextBase, true);
+                syncDirectory(directory);
+
+                List<LogSegment> toRemove = new ArrayList<>(segments);
+                segments.clear();
+                segments.add(fresh);
+                for (LogSegment old : toRemove) {
+                    old.close();
+                    Files.deleteIfExists(old.path());
+                }
+                syncDirectory(directory);
+                return;
+            }
+
+            boolean deletedAny = false;
+            while (segments.size() > 1 && segments.getFirst().lastIndex() <= upToIndexInclusive) {
+                LogSegment removed = segments.removeFirst();
+                removed.close();
+                Files.deleteIfExists(removed.path());
+                deletedAny = true;
+            }
+            if (deletedAny) {
+                syncDirectory(directory);
+            }
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    @Override
+    public void resetToIndex(long nextBaseIndex) throws IOException {
+        if (nextBaseIndex < 1) {
+            throw new IllegalArgumentException("nextBaseIndex must be >= 1, got: " + nextBaseIndex);
+        }
+
+        lock.writeLock().lock();
+        try {
+            ensureOpen();
+            List<LogSegment> toRemove = new ArrayList<>(segments);
+            segments.clear();
+            for (LogSegment old : toRemove) {
+                old.close();
+                Files.deleteIfExists(old.path());
+            }
+
+            Path freshPath = directory.resolve(LogSegment.fileName(nextBaseIndex));
+            LogSegment fresh = LogSegment.open(freshPath, nextBaseIndex, true);
+            segments.add(fresh);
+            syncDirectory(directory);
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    @Override
     public long firstIndex() {
         lock.readLock().lock();
         try {
