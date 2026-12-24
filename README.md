@@ -1,5 +1,11 @@
 # Raft Log Engine
 
+[![CI](https://github.com/devanupriyj-code/raft-log-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/devanupriyj-code/raft-log-engine/actions/workflows/ci.yml)
+![Java 21](https://img.shields.io/badge/Java-21-ED8B00?logo=openjdk&logoColor=white)
+![Maven](https://img.shields.io/badge/Maven-3.9%2B-C71A36?logo=apachemaven&logoColor=white)
+![gRPC + Protobuf](https://img.shields.io/badge/Transport-gRPC%20%2B%20Protobuf-244C5A)
+[![GitHub Issues](https://img.shields.io/github/issues/devanupriyj-code/raft-log-engine)](https://github.com/devanupriyj-code/raft-log-engine/issues)
+
 A distributed, fault-tolerant, append-only log replication engine built from scratch in **Java 21** using pure Java NIO storage, the **Raft consensus algorithm**, and **gRPC + Protobuf** networking.
 
 ---
