@@ -220,9 +220,7 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
 
                 long prevLogIndex = peerNext - 1;
                 long prevLogTerm = readTermAtLocked(prevLogIndex);
-                List<LogEntry> entries = (peerNext <= lastLogIdx)
-                        ? readRangeUnchecked(peerNext, lastLogIdx)
-                        : List.of();
+                List<LogEntry> entries = readCappedEntriesLocked(peerNext, lastLogIdx);
                 AppendEntriesRequest request = new AppendEntriesRequest(
                         currentTerm,
                         config.nodeId(),
@@ -876,6 +874,31 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
                 ? minNanos
                 : ThreadLocalRandom.current().nextLong(minNanos, maxNanos + 1);
         electionDeadlineNanos = System.nanoTime() + timeoutNanos;
+    }
+
+    private List<LogEntry> readCappedEntriesLocked(long fromIndex, long lastLogIdx) {
+        if (fromIndex > lastLogIdx) {
+            return List.of();
+        }
+        long cappedEnd = Math.min(lastLogIdx, fromIndex + config.maxAppendEntriesCount() - 1L);
+        List<LogEntry> candidates = readRangeUnchecked(fromIndex, cappedEnd);
+        if (candidates.size() <= 1) {
+            return candidates;
+        }
+
+        int maxBytes = config.maxAppendEntriesBytes();
+        List<LogEntry> bounded = new ArrayList<>(candidates.size());
+        long accumulatedBytes = 0L;
+        for (LogEntry entry : candidates) {
+            int entryBytes = entry.payloadLength();
+            // Always include at least the first entry so a single oversized entry still makes progress.
+            if (!bounded.isEmpty() && accumulatedBytes + entryBytes > maxBytes) {
+                break;
+            }
+            bounded.add(entry);
+            accumulatedBytes += entryBytes;
+        }
+        return bounded;
     }
 
     private long readTermAtLocked(long index) {

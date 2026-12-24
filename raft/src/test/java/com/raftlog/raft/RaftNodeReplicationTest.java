@@ -275,6 +275,104 @@ class RaftNodeReplicationTest {
         }
     }
 
+    @Test
+    void leaderCapsAppendEntriesByCountAndBytesAndCatchesUpLaggingFollowerAcrossMultipleRpcs()
+            throws Exception {
+        assertThatThrownBy(() -> new RaftConfig(
+                "n1", List.of("n2"), Duration.ofMillis(150), Duration.ofMillis(300), Duration.ofMillis(50), 0, 1024))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new RaftConfig(
+                "n1", List.of("n2"), Duration.ofMillis(150), Duration.ofMillis(300), Duration.ofMillis(50), 10, 0))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        InMemoryNetwork net = new InMemoryNetwork();
+        List<String> nodes = List.of("n1", "n2", "n3");
+        List<LogEntry> appliedN1 = new ArrayList<>();
+        List<LogEntry> appliedN2 = new ArrayList<>();
+        List<LogEntry> appliedN3 = new ArrayList<>();
+        List<AppendEntriesRequest> sentToN3 = new ArrayList<>();
+
+        // Wrap n1's transport to inspect every AppendEntries sent to n3
+        RaftTransport baseN1Transport = net.transportFor("n1");
+        RaftTransport spyingN1Transport = new RaftTransport() {
+            @Override
+            public CompletableFuture<RequestVoteResponse> sendRequestVote(
+                    String peerId, RequestVoteRequest request) {
+                return baseN1Transport.sendRequestVote(peerId, request);
+            }
+
+            @Override
+            public CompletableFuture<AppendEntriesResponse> sendAppendEntries(
+                    String peerId, AppendEntriesRequest request) {
+                if ("n3".equals(peerId) && !request.entries().isEmpty()) {
+                    sentToN3.add(request);
+                }
+                return baseN1Transport.sendAppendEntries(peerId, request);
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        // Cap each AppendEntries RPC at max 2 entries and max 70 payload bytes
+        RaftConfig leaderCfg = new RaftConfig(
+                "n1", List.of("n2", "n3"),
+                Duration.ofMillis(150), Duration.ofMillis(300), Duration.ofMillis(50),
+                2, 70);
+
+        try (RaftNode n1 = new RaftNode(
+                leaderCfg,
+                SegmentedWal.open(tempDir.resolve("cap-n1-wal")),
+                FileRaftStateStore.open(tempDir.resolve("cap-n1-state.bin")),
+                spyingN1Transport,
+                appliedN1::add);
+             RaftNode n2 = createNode("n2", nodes, net, appliedN2);
+             RaftNode n3 = createNode("n3", nodes, net, appliedN3)) {
+
+            net.register("n1", n1);
+
+            // Isolate n3 so it falls behind by 7 entries (including a 120-byte oversized single entry)
+            net.isolate("n3");
+            n1.startElection();
+
+            List<CompletableFuture<Long>> proposals = new ArrayList<>();
+            for (int i = 1; i <= 4; i++) {
+                proposals.add(n1.propose(new byte[25])); // 25B each: 2 fit within 70B cap
+            }
+            proposals.add(n1.propose(new byte[120]));     // single oversized entry (> 70B cap) must still ship alone
+            proposals.add(n1.propose(new byte[45]));      // 45B + 45B = 90B > 70B => splits into separate RPCs
+            proposals.add(n1.propose(new byte[45]));
+
+            for (int r = 0; r < 8; r++) {
+                n1.sendHeartbeats();
+            }
+            for (CompletableFuture<Long> f : proposals) {
+                f.get();
+            }
+            assertThat(n1.commitIndex()).isEqualTo(7L);
+            assertThat(n2.commitIndex()).isEqualTo(7L);
+
+            // Heal n3 and verify chunked catch-up respects both count and byte caps
+            net.heal("n3");
+            for (int r = 0; r < 10; r++) {
+                n1.sendHeartbeats();
+            }
+
+            assertThat(n3.commitIndex()).isEqualTo(7L);
+            assertThat(appliedN3).isEqualTo(appliedN1);
+            assertThat(sentToN3).hasSizeGreaterThanOrEqualTo(5);
+
+            for (AppendEntriesRequest req : sentToN3) {
+                assertThat(req.entries().size()).isLessThanOrEqualTo(2);
+                int totalPayloadBytes = req.entries().stream().mapToInt(LogEntry::payloadLength).sum();
+                if (req.entries().size() > 1) {
+                    assertThat(totalPayloadBytes).isLessThanOrEqualTo(70);
+                }
+            }
+        }
+    }
+
     private RaftNode createNode(
             String nodeId, List<String> allNodes, InMemoryNetwork net, List<LogEntry> applied)
             throws IOException {
