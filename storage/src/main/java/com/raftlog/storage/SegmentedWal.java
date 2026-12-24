@@ -77,7 +77,8 @@ public final class SegmentedWal implements WriteAheadLog {
     }
 
     /**
-     * Opens or creates a {@code SegmentedWal} in {@code directory}.
+     * Opens or creates a {@code SegmentedWal} in {@code directory} expecting the log to start at
+     * index {@code 1}.
      *
      * @param directory           WAL directory (created if it does not exist)
      * @param maxSegmentSizeBytes soft size cap in bytes before rolling over to a new segment
@@ -85,10 +86,32 @@ public final class SegmentedWal implements WriteAheadLog {
      */
     public static SegmentedWal open(Path directory, long maxSegmentSizeBytes, boolean syncOnAppend)
             throws IOException {
+        return open(directory, maxSegmentSizeBytes, syncOnAppend, 1L);
+    }
+
+    /**
+     * Opens or creates a {@code SegmentedWal} in {@code directory}, verifying that the initial
+     * segment starts at {@code expectedFirstIndex} (default {@code 1}, or a snapshot-compacted
+     * boundary in Phase 3).
+     *
+     * @param directory           WAL directory (created if it does not exist)
+     * @param maxSegmentSizeBytes soft size cap in bytes before rolling over to a new segment
+     * @param syncOnAppend        whether to call {@code fsync} on every {@code append} / {@code appendBatch}
+     * @param expectedFirstIndex  1-based base index expected for the first segment ({@code >= 1})
+     */
+    public static SegmentedWal open(
+            Path directory,
+            long maxSegmentSizeBytes,
+            boolean syncOnAppend,
+            long expectedFirstIndex) throws IOException {
         Objects.requireNonNull(directory, "directory must not be null");
         if (maxSegmentSizeBytes <= 0) {
             throw new IllegalArgumentException(
                     "maxSegmentSizeBytes must be > 0, got: " + maxSegmentSizeBytes);
+        }
+        if (expectedFirstIndex < 1) {
+            throw new IllegalArgumentException(
+                    "expectedFirstIndex must be >= 1, got: " + expectedFirstIndex);
         }
 
         Files.createDirectories(directory);
@@ -100,10 +123,19 @@ public final class SegmentedWal implements WriteAheadLog {
         try {
             List<SegmentFile> discovered = discoverSegmentFiles(directory);
             if (discovered.isEmpty()) {
-                Path initialPath = directory.resolve(LogSegment.fileName(1L));
-                opened.add(LogSegment.open(initialPath, 1L, true));
+                Path initialPath = directory.resolve(LogSegment.fileName(expectedFirstIndex));
+                opened.add(LogSegment.open(initialPath, expectedFirstIndex, true));
                 syncDirectory(directory);
             } else {
+                SegmentFile first = discovered.getFirst();
+                if (first.baseIndex() != expectedFirstIndex) {
+                    throw new CorruptedRecordException(
+                            Reason.INVALID_METADATA,
+                            "Missing prefix segment: expected first segment baseIndex "
+                                    + expectedFirstIndex + ", but found " + first.path().getFileName()
+                                    + " (baseIndex=" + first.baseIndex() + ")");
+                }
+
                 for (int i = 0; i < discovered.size(); i++) {
                     SegmentFile file = discovered.get(i);
                     boolean isLast = (i == discovered.size() - 1);

@@ -561,6 +561,43 @@ class SegmentedWalTest {
         }
     }
 
+    @Test
+    void failsFastWhenInitialPrefixSegmentIsMissing() throws IOException {
+        Path walDir = tempDir.resolve("missing-prefix");
+        long maxSegmentBytes = 100L;
+        List<LogEntry> seeded = new ArrayList<>();
+        for (int i = 1; i <= 6; i++) {
+            seeded.add(entry(1L, i, String.format("entry---%08d", i)));
+        }
+
+        try (SegmentedWal wal = SegmentedWal.open(walDir, maxSegmentBytes)) {
+            wal.appendBatch(seeded);
+            assertThat(wal.segmentCount()).isEqualTo(3);
+        }
+
+        // Delete the first segment [1,2], leaving [3,4] and [5,6]
+        Files.delete(walDir.resolve(LogSegment.fileName(1L)));
+
+        // Default open expects baseIndex == 1 and must fail fast
+        assertThatThrownBy(() -> SegmentedWal.open(walDir, maxSegmentBytes))
+                .isInstanceOf(CorruptedRecordException.class)
+                .hasMessageContaining("Missing prefix segment")
+                .extracting(e -> ((CorruptedRecordException) e).reason())
+                .isEqualTo(Reason.INVALID_METADATA);
+
+        // Invalid expectedFirstIndex (< 1) must be rejected
+        assertThatThrownBy(() -> SegmentedWal.open(walDir, maxSegmentBytes, true, 0L))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        // Explicitly authorizing baseIndex == 3 (e.g., post-snapshot boundary) succeeds and proves LOCK was released
+        try (SegmentedWal reopened = SegmentedWal.open(walDir, maxSegmentBytes, true, 3L)) {
+            assertThat(reopened.firstIndex()).isEqualTo(3L);
+            assertThat(reopened.lastIndex()).isEqualTo(6L);
+            assertThat(reopened.read(2L)).isEmpty();
+            assertThat(reopened.readRange(3L, 6L)).containsExactlyElementsOf(seeded.subList(2, 6));
+        }
+    }
+
     private static LogEntry entry(long term, long index, String payload) {
         return new LogEntry(term, index, payload.getBytes(StandardCharsets.UTF_8));
     }
