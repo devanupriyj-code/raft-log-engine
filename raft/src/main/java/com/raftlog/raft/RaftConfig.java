@@ -12,7 +12,31 @@ public record RaftConfig(
         List<String> peerIds,
         Duration electionTimeoutMin,
         Duration electionTimeoutMax,
-        Duration heartbeatInterval) {
+        Duration heartbeatInterval,
+        int maxAppendEntriesCount,
+        int maxAppendEntriesBytes) {
+
+    /** Default maximum number of log entries sent in a single {@code AppendEntries} RPC. */
+    public static final int DEFAULT_MAX_APPEND_ENTRIES_COUNT = 1_000;
+
+    /** Default maximum payload bytes sent in a single {@code AppendEntries} RPC (4 MiB). */
+    public static final int DEFAULT_MAX_APPEND_ENTRIES_BYTES = 4 * 1024 * 1024;
+
+    public RaftConfig(
+            String nodeId,
+            List<String> peerIds,
+            Duration electionTimeoutMin,
+            Duration electionTimeoutMax,
+            Duration heartbeatInterval) {
+        this(
+                nodeId,
+                peerIds,
+                electionTimeoutMin,
+                electionTimeoutMax,
+                heartbeatInterval,
+                DEFAULT_MAX_APPEND_ENTRIES_COUNT,
+                DEFAULT_MAX_APPEND_ENTRIES_BYTES);
+    }
 
     public RaftConfig {
         Objects.requireNonNull(nodeId, "nodeId must not be null");
@@ -40,6 +64,14 @@ public record RaftConfig(
         }
         if (heartbeatInterval.isZero() || heartbeatInterval.isNegative()) {
             throw new IllegalArgumentException("heartbeatInterval must be > 0");
+        }
+        if (maxAppendEntriesCount < 1) {
+            throw new IllegalArgumentException(
+                    "maxAppendEntriesCount must be >= 1, got: " + maxAppendEntriesCount);
+        }
+        if (maxAppendEntriesBytes < 1) {
+            throw new IllegalArgumentException(
+                    "maxAppendEntriesBytes must be >= 1, got: " + maxAppendEntriesBytes);
         }
     }
 
