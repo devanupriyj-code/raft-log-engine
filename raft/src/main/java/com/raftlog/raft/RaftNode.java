@@ -414,8 +414,16 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
                 }
             }
 
-            // Reconcile incoming entries: truncate conflicting suffix and append new entries
+            // Validate incoming entries are strictly contiguous starting at prevLogIndex + 1 before mutating WAL
             List<LogEntry> entries = request.entries();
+            for (int i = 0; i < entries.size(); i++) {
+                long expectedIndex = request.prevLogIndex() + 1 + i;
+                if (entries.get(i).index() != expectedIndex) {
+                    return new AppendEntriesResponse(currentTerm, false, lastLogIndexLocked());
+                }
+            }
+
+            // Reconcile incoming entries: truncate conflicting suffix and append new entries
             for (int i = 0; i < entries.size(); i++) {
                 LogEntry incoming = entries.get(i);
                 if (incoming.index() <= snapshotLastIndex) {

@@ -145,6 +145,40 @@ class RaftNodeReplicationTest {
     }
 
     @Test
+    void followerRejectsMalformedNonContiguousAppendEntriesWithoutMutatingWal() throws IOException {
+        InMemoryNetwork net = new InMemoryNetwork();
+        List<String> nodes = List.of("n1", "n2", "n3");
+
+        WriteAheadLog followerWal = SegmentedWal.open(tempDir.resolve("n2-malformed-wal"));
+        followerWal.append(new LogEntry(1L, 1L, bytes("a")));
+
+        try (RaftNode follower = createNodeWithWal("n2", nodes, net, followerWal, new ArrayList<>())) {
+            // Wrong starting index (expected 2, got 3)
+            AppendEntriesResponse badStart = follower.handleAppendEntries(new AppendEntriesRequest(
+                    2L, "n1", 1L, 1L, List.of(new LogEntry(2L, 3L, bytes("c"))), 0L));
+            assertThat(badStart.success()).isFalse();
+            assertThat(follower.lastLogIndex()).isEqualTo(1L);
+
+            // Gap inside batch ([2, 4] missing 3) must fail before writing entry 2
+            AppendEntriesResponse gapped = follower.handleAppendEntries(new AppendEntriesRequest(
+                    2L, "n1", 1L, 1L, List.of(
+                            new LogEntry(2L, 2L, bytes("b")),
+                            new LogEntry(2L, 4L, bytes("d"))), 0L));
+            assertThat(gapped.success()).isFalse();
+            assertThat(follower.lastLogIndex()).isEqualTo(1L);
+
+            // Subsequent valid contiguous batch succeeds cleanly
+            AppendEntriesResponse valid = follower.handleAppendEntries(new AppendEntriesRequest(
+                    2L, "n1", 1L, 1L, List.of(
+                            new LogEntry(2L, 2L, bytes("b")),
+                            new LogEntry(2L, 3L, bytes("c"))), 3L));
+            assertThat(valid.success()).isTrue();
+            assertThat(valid.matchIndex()).isEqualTo(3L);
+            assertThat(follower.commitIndex()).isEqualTo(3L);
+        }
+    }
+
+    @Test
     void partitionedOldLeaderCannotCommitAndCatchesUpAfterPartitionHeals() throws Exception {
         InMemoryNetwork net = new InMemoryNetwork();
         List<String> nodes = List.of("n1", "n2", "n3");
