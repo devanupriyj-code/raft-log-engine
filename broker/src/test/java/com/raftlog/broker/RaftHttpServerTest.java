@@ -1,0 +1,195 @@
+package com.raftlog.broker;
+
+import com.raftlog.raft.AppendEntriesRequest;
+import com.raftlog.raft.AppendEntriesResponse;
+import com.raftlog.raft.FileRaftStateStore;
+import com.raftlog.raft.PeerAddress;
+import com.raftlog.raft.RaftConfig;
+import com.raftlog.raft.RaftNode;
+import com.raftlog.raft.RaftRole;
+import com.raftlog.raft.RaftRpcHandler;
+import com.raftlog.raft.RequestVoteRequest;
+import com.raftlog.raft.RequestVoteResponse;
+import com.raftlog.storage.SegmentedWal;
+import com.raftlog.transport.GrpcRaftServer;
+import com.raftlog.transport.GrpcRaftTransport;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * Integration tests for {@link RaftHttpServer} and {@link RaftNodeServerMain} configuration parsing.
+ */
+class RaftHttpServerTest {
+
+    @TempDir
+    Path tempDir;
+
+    @Test
+    void parsesPeerListAndRejectsMalformedEntries() {
+        assertThat(RaftNodeServerMain.parsePeers("")).isEmpty();
+        assertThat(RaftNodeServerMain.parsePeers("   ")).isEmpty();
+
+        Map<String, PeerAddress> parsed = RaftNodeServerMain.parsePeers(
+                "node-2=node-2:7001, node-3=10.0.0.3:7002");
+        assertThat(parsed).containsOnlyKeys("node-2", "node-3");
+        assertThat(parsed.get("node-2")).isEqualTo(new PeerAddress("node-2", "node-2", 7001));
+        assertThat(parsed.get("node-3")).isEqualTo(new PeerAddress("node-3", "10.0.0.3", 7002));
+
+        assertThatThrownBy(() -> RaftNodeServerMain.parsePeers("invalid-peer"))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void servesHealthStatusAppendAndReadEndpointsAcrossLiveThreeNodeCluster() throws Exception {
+        List<String> nodeIds = List.of("n1", "n2", "n3");
+        Map<String, AtomicReference<RaftRpcHandler>> delegates = new HashMap<>();
+        Map<String, GrpcRaftServer> grpcServers = new HashMap<>();
+        Map<String, PeerAddress> addresses = new HashMap<>();
+        Map<String, RaftNode> nodes = new HashMap<>();
+        Map<String, LogBroker> brokers = new HashMap<>();
+        Map<String, RaftHttpServer> httpServers = new HashMap<>();
+
+        try {
+            for (String id : nodeIds) {
+                AtomicReference<RaftRpcHandler> ref = new AtomicReference<>();
+                delegates.put(id, ref);
+                GrpcRaftServer server = GrpcRaftServer.start(0, new RaftRpcHandler() {
+                    @Override
+                    public RequestVoteResponse handleRequestVote(RequestVoteRequest request) {
+                        RaftRpcHandler target = ref.get();
+                        return target == null ? new RequestVoteResponse(0L, false) : target.handleRequestVote(request);
+                    }
+
+                    @Override
+                    public AppendEntriesResponse handleAppendEntries(AppendEntriesRequest request) {
+                        RaftRpcHandler target = ref.get();
+                        return target == null ? new AppendEntriesResponse(0L, false, 0L) : target.handleAppendEntries(request);
+                    }
+                });
+                grpcServers.put(id, server);
+                addresses.put(id, new PeerAddress(id, "127.0.0.1", server.port()));
+            }
+
+            for (String id : nodeIds) {
+                List<String> peerIds = nodeIds.stream().filter(p -> !p.equals(id)).toList();
+                Map<String, PeerAddress> peerMap = new HashMap<>();
+                for (String peerId : peerIds) {
+                    peerMap.put(peerId, addresses.get(peerId));
+                }
+                RaftConfig cfg = new RaftConfig(
+                        id, peerIds, Duration.ofMillis(80), Duration.ofMillis(160), Duration.ofMillis(25));
+                RaftNode node = new RaftNode(
+                        cfg,
+                        SegmentedWal.open(tempDir.resolve(id + "/wal")),
+                        FileRaftStateStore.open(tempDir.resolve(id + "/raft-state.bin")),
+                        new GrpcRaftTransport(peerMap, Duration.ofMillis(400)),
+                        entry -> {});
+                delegates.get(id).set(node);
+                LogBroker broker = new LogBroker(node);
+                RaftHttpServer http = RaftHttpServer.start(0, node, broker);
+                nodes.put(id, node);
+                brokers.put(id, broker);
+                httpServers.put(id, http);
+            }
+
+            nodes.values().forEach(RaftNode::start);
+            String leaderId = awaitLeader(nodes, Duration.ofSeconds(5));
+            String followerId = nodeIds.stream().filter(id -> !id.equals(leaderId)).findFirst().orElseThrow();
+
+            HttpClient client = HttpClient.newHttpClient();
+            String leaderBase = "http://127.0.0.1:" + httpServers.get(leaderId).port();
+            String followerBase = "http://127.0.0.1:" + httpServers.get(followerId).port();
+
+            // Health & status endpoints
+            HttpResponse<String> health = client.send(
+                    HttpRequest.newBuilder(URI.create(leaderBase + "/health")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(health.statusCode()).isEqualTo(200);
+            assertThat(health.body()).contains("\"status\":\"UP\"").contains("\"role\":\"LEADER\"");
+
+            HttpResponse<String> status = client.send(
+                    HttpRequest.newBuilder(URI.create(leaderBase + "/status")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(status.statusCode()).isEqualTo(200);
+            assertThat(status.body()).contains("\"nodeId\":\"" + leaderId + "\"");
+
+            // POST /append on leader commits and returns offset 1
+            HttpResponse<String> appendResp = client.send(
+                    HttpRequest.newBuilder(URI.create(leaderBase + "/append"))
+                            .POST(HttpRequest.BodyPublishers.ofString("hello-http-raft"))
+                            .build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(appendResp.statusCode()).isEqualTo(200);
+            assertThat(appendResp.body()).isEqualTo("{\"offset\":1}");
+
+            // POST /append on follower returns 503 with X-Raft-Leader hint
+            HttpResponse<String> followerAppend = client.send(
+                    HttpRequest.newBuilder(URI.create(followerBase + "/append"))
+                            .POST(HttpRequest.BodyPublishers.ofString("should-redirect"))
+                            .build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(followerAppend.statusCode()).isEqualTo(503);
+            assertThat(followerAppend.headers().firstValue("X-Raft-Leader")).contains(leaderId);
+
+            // GET /read/1 returns exact bytes + headers
+            HttpResponse<byte[]> readOk = client.send(
+                    HttpRequest.newBuilder(URI.create(leaderBase + "/read/1")).GET().build(),
+                    HttpResponse.BodyHandlers.ofByteArray());
+            assertThat(readOk.statusCode()).isEqualTo(200);
+            assertThat(new String(readOk.body(), StandardCharsets.UTF_8)).isEqualTo("hello-http-raft");
+            assertThat(readOk.headers().firstValue("X-Raft-Index")).contains("1");
+
+            // Missing offset -> 404; invalid offset -> 400
+            HttpResponse<String> notFound = client.send(
+                    HttpRequest.newBuilder(URI.create(leaderBase + "/read/999")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(notFound.statusCode()).isEqualTo(404);
+
+            HttpResponse<String> badOffset = client.send(
+                    HttpRequest.newBuilder(URI.create(leaderBase + "/read/not-a-number")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(badOffset.statusCode()).isEqualTo(400);
+        } finally {
+            for (RaftHttpServer http : httpServers.values()) {
+                http.close();
+            }
+            for (LogBroker broker : brokers.values()) {
+                broker.close();
+            }
+            for (GrpcRaftServer grpc : grpcServers.values()) {
+                grpc.close();
+            }
+            for (RaftNode node : nodes.values()) {
+                node.close();
+            }
+        }
+    }
+
+    private static String awaitLeader(Map<String, RaftNode> nodes, Duration timeout) throws InterruptedException {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        while (System.nanoTime() < deadline) {
+            for (Map.Entry<String, RaftNode> entry : nodes.entrySet()) {
+                if (entry.getValue().role() == RaftRole.LEADER) {
+                    return entry.getKey();
+                }
+            }
+            Thread.sleep(15);
+        }
+        throw new AssertionError("No leader elected within " + timeout);
+    }
+}

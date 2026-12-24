@@ -1,0 +1,212 @@
+package com.raftlog.broker;
+
+import com.raftlog.raft.NotLeaderException;
+import com.raftlog.raft.RaftNode;
+import com.raftlog.storage.LogEntry;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+
+/**
+ * Lightweight zero-dependency HTTP server exposing client append, read, status, and health
+ * endpoints on top of {@link LogBroker} and {@link RaftNode}.
+ *
+ * <ul>
+ *   <li>{@code GET /health} — liveness &amp; cluster role JSON</li>
+ *   <li>{@code GET /status} — detailed Raft state JSON</li>
+ *   <li>{@code POST /append} — appends raw body bytes to the Raft cluster</li>
+ *   <li>{@code GET /read/{offset}} — reads committed payload bytes at 1-based {@code offset}</li>
+ * </ul>
+ */
+public final class RaftHttpServer implements AutoCloseable {
+
+    private static final Duration APPEND_TIMEOUT = Duration.ofSeconds(5);
+
+    private final HttpServer server;
+    private final ExecutorService executor;
+    private final RaftNode raftNode;
+    private final LogBroker broker;
+    private volatile boolean closed;
+
+    private RaftHttpServer(
+            HttpServer server,
+            ExecutorService executor,
+            RaftNode raftNode,
+            LogBroker broker) {
+        this.server = server;
+        this.executor = executor;
+        this.raftNode = raftNode;
+        this.broker = broker;
+    }
+
+    /**
+     * Starts an HTTP server bound to {@code port} (pass {@code 0} for an ephemeral port).
+     */
+    public static RaftHttpServer start(int port, RaftNode raftNode, LogBroker broker) throws IOException {
+        Objects.requireNonNull(raftNode, "raftNode must not be null");
+        Objects.requireNonNull(broker, "broker must not be null");
+        if (port < 0 || port > 65535) {
+            throw new IllegalArgumentException("port must be in [0, 65535], got: " + port);
+        }
+
+        HttpServer httpServer = HttpServer.create(new InetSocketAddress(port), 0);
+        ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
+        httpServer.setExecutor(pool);
+
+        RaftHttpServer instance = new RaftHttpServer(httpServer, pool, raftNode, broker);
+        httpServer.createContext("/health", instance::handleHealth);
+        httpServer.createContext("/status", instance::handleStatus);
+        httpServer.createContext("/append", instance::handleAppend);
+        httpServer.createContext("/read/", instance::handleRead);
+        httpServer.start();
+        return instance;
+    }
+
+    public int port() {
+        return server.getAddress().getPort();
+    }
+
+    @Override
+    public void close() {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        server.stop(1);
+        executor.shutdownNow();
+    }
+
+    private void handleHealth(HttpExchange exchange) throws IOException {
+        if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+            sendJson(exchange, 405, "{\"error\":\"METHOD_NOT_ALLOWED\"}");
+            return;
+        }
+        String json = "{"
+                + "\"status\":\"UP\","
+                + "\"nodeId\":" + jsonString(raftNode.nodeId()) + ","
+                + "\"role\":" + jsonString(raftNode.role().name()) + ","
+                + "\"term\":" + raftNode.currentTerm() + ","
+                + "\"leaderId\":" + jsonOptional(raftNode.leaderId()) + ","
+                + "\"highWatermark\":" + broker.highWatermark()
+                + "}";
+        sendJson(exchange, 200, json);
+    }
+
+    private void handleStatus(HttpExchange exchange) throws IOException {
+        if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+            sendJson(exchange, 405, "{\"error\":\"METHOD_NOT_ALLOWED\"}");
+            return;
+        }
+        String json = "{"
+                + "\"nodeId\":" + jsonString(raftNode.nodeId()) + ","
+                + "\"role\":" + jsonString(raftNode.role().name()) + ","
+                + "\"term\":" + raftNode.currentTerm() + ","
+                + "\"leaderId\":" + jsonOptional(raftNode.leaderId()) + ","
+                + "\"commitIndex\":" + raftNode.commitIndex() + ","
+                + "\"lastApplied\":" + raftNode.lastApplied() + ","
+                + "\"lastLogIndex\":" + raftNode.lastLogIndex()
+                + "}";
+        sendJson(exchange, 200, json);
+    }
+
+    private void handleAppend(HttpExchange exchange) throws IOException {
+        if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+            sendJson(exchange, 405, "{\"error\":\"METHOD_NOT_ALLOWED\"}");
+            return;
+        }
+
+        byte[] payload = exchange.getRequestBody().readAllBytes();
+        try {
+            long offset = broker.append(payload)
+                    .get(APPEND_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            sendJson(exchange, 200, "{\"offset\":" + offset + "}");
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof NotLeaderException notLeader) {
+                notLeader.leaderHint().ifPresent(
+                        hint -> exchange.getResponseHeaders().set("X-Raft-Leader", hint));
+                String json = "{\"error\":\"NOT_LEADER\",\"leaderHint\":"
+                        + jsonOptional(notLeader.leaderHint()) + "}";
+                sendJson(exchange, 503, json);
+            } else {
+                sendJson(exchange, 500, "{\"error\":\"INTERNAL_ERROR\"}");
+            }
+        } catch (TimeoutException e) {
+            sendJson(exchange, 504, "{\"error\":\"COMMIT_TIMEOUT\"}");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            sendJson(exchange, 503, "{\"error\":\"INTERRUPTED\"}");
+        }
+    }
+
+    private void handleRead(HttpExchange exchange) throws IOException {
+        if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+            sendJson(exchange, 405, "{\"error\":\"METHOD_NOT_ALLOWED\"}");
+            return;
+        }
+
+        String path = exchange.getRequestURI().getPath();
+        String suffix = path.substring("/read/".length());
+        long offset;
+        try {
+            offset = Long.parseLong(suffix);
+            if (offset < 1) {
+                sendJson(exchange, 400, "{\"error\":\"INVALID_OFFSET\"}");
+                return;
+            }
+        } catch (NumberFormatException e) {
+            sendJson(exchange, 400, "{\"error\":\"INVALID_OFFSET\"}");
+            return;
+        }
+
+        Optional<LogEntry> found = broker.read(offset);
+        if (found.isEmpty()) {
+            sendJson(exchange, 404, "{\"error\":\"NOT_FOUND\"}");
+            return;
+        }
+
+        LogEntry entry = found.get();
+        byte[] payload = entry.payload();
+        exchange.getResponseHeaders().set("Content-Type", "application/octet-stream");
+        exchange.getResponseHeaders().set("X-Raft-Index", Long.toString(entry.index()));
+        exchange.getResponseHeaders().set("X-Raft-Term", Long.toString(entry.term()));
+        exchange.sendResponseHeaders(200, payload.length == 0 ? -1 : payload.length);
+        if (payload.length > 0) {
+            try (OutputStream out = exchange.getResponseBody()) {
+                out.write(payload);
+            }
+        } else {
+            exchange.getResponseBody().close();
+        }
+    }
+
+    private static void sendJson(HttpExchange exchange, int statusCode, String json) throws IOException {
+        byte[] body = json.getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+        exchange.sendResponseHeaders(statusCode, body.length);
+        try (OutputStream out = exchange.getResponseBody()) {
+            out.write(body);
+        }
+    }
+
+    private static String jsonOptional(Optional<String> value) {
+        return value.map(RaftHttpServer::jsonString).orElse("null");
+    }
+
+    private static String jsonString(String value) {
+        String escaped = value.replace("\\", "\\\\").replace("\"", "\\\"");
+        return "\"" + escaped + "\"";
+    }
+}

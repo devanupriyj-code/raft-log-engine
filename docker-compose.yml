@@ -1,0 +1,72 @@
+services:
+  node-1:
+    build: .
+    container_name: raft-node-1
+    environment:
+      NODE_ID: node-1
+      RAFT_PORT: "7001"
+      HTTP_PORT: "8080"
+      DATA_DIR: /data
+      PEERS: "node-2=node-2:7001,node-3=node-3:7001"
+    ports:
+      - "8081:8080"
+    volumes:
+      - node1-data:/data
+    networks:
+      - raft-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  node-2:
+    build: .
+    container_name: raft-node-2
+    environment:
+      NODE_ID: node-2
+      RAFT_PORT: "7001"
+      HTTP_PORT: "8080"
+      DATA_DIR: /data
+      PEERS: "node-1=node-1:7001,node-3=node-3:7001"
+    ports:
+      - "8082:8080"
+    volumes:
+      - node2-data:/data
+    networks:
+      - raft-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  node-3:
+    build: .
+    container_name: raft-node-3
+    environment:
+      NODE_ID: node-3
+      RAFT_PORT: "7001"
+      HTTP_PORT: "8080"
+      DATA_DIR: /data
+      PEERS: "node-1=node-1:7001,node-2=node-2:7001"
+    ports:
+      - "8083:8080"
+    volumes:
+      - node3-data:/data
+    networks:
+      - raft-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  node1-data:
+  node2-data:
+  node3-data:
+
+networks:
+  raft-net:
+    driver: bridge
