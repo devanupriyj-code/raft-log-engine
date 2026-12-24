@@ -17,6 +17,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -190,6 +191,53 @@ class RaftNodeElectionTest {
             RequestVoteResponse rival = restarted.handleRequestVote(
                     new RequestVoteRequest(4L, "n3", 0L, 0L));
             assertThat(rival.voteGranted()).isFalse();
+        }
+    }
+
+    @Test
+    void leaderTimerRespectsConfiguredHeartbeatIntervalInsteadOfFiringEveryTick() throws Exception {
+        AtomicInteger appendCount = new AtomicInteger();
+        RaftTransport countingTransport = new RaftTransport() {
+            @Override
+            public CompletableFuture<RequestVoteResponse> sendRequestVote(
+                    String peerId, RequestVoteRequest request) {
+                return CompletableFuture.completedFuture(new RequestVoteResponse(request.term(), true));
+            }
+
+            @Override
+            public CompletableFuture<AppendEntriesResponse> sendAppendEntries(
+                    String peerId, AppendEntriesRequest request) {
+                appendCount.incrementAndGet();
+                return CompletableFuture.completedFuture(new AppendEntriesResponse(request.term(), true, 0L));
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        // Heartbeat interval is 120 ms (6x longer than the 20 ms timer tick).
+        RaftConfig cfg = new RaftConfig(
+                "n1",
+                List.of("n2"),
+                Duration.ofMillis(400),
+                Duration.ofMillis(600),
+                Duration.ofMillis(120));
+
+        try (RaftNode leader = new RaftNode(
+                cfg,
+                SegmentedWal.open(tempDir.resolve("hb-wal")),
+                FileRaftStateStore.open(tempDir.resolve("hb-state.bin")),
+                countingTransport,
+                entry -> {})) {
+            leader.startElection();
+            assertThat(leader.role()).isEqualTo(RaftRole.LEADER);
+
+            leader.start();
+            Thread.sleep(280);
+
+            // Expect initial immediate heartbeat + ~2 interval heartbeats (far below ~14 if firing every 20 ms)
+            assertThat(appendCount.get()).isBetween(2, 5);
         }
     }
 

@@ -53,6 +53,7 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
     private long commitIndex = 0L;
     private long lastApplied = 0L;
     private long electionDeadlineNanos;
+    private long nextHeartbeatNanos;
 
     // Volatile state on leaders
     private final Map<String, Long> nextIndex = new HashMap<>();
@@ -195,6 +196,7 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
             if (role != RaftRole.LEADER) {
                 return;
             }
+            nextHeartbeatNanos = System.nanoTime() + config.heartbeatInterval().toNanos();
             outboundAppends = new ArrayList<>(config.peerIds().size());
             outboundSnapshots = new ArrayList<>();
             long lastLogIdx = lastLogIndexLocked();
@@ -658,7 +660,9 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
                 return;
             }
             if (role == RaftRole.LEADER) {
-                shouldHeartbeat = true;
+                if (System.nanoTime() >= nextHeartbeatNanos) {
+                    shouldHeartbeat = true;
+                }
             } else if (System.nanoTime() >= electionDeadlineNanos) {
                 shouldElect = true;
             }
@@ -752,6 +756,7 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
     private void becomeLeaderLocked() {
         role = RaftRole.LEADER;
         leaderId = Optional.of(config.nodeId());
+        nextHeartbeatNanos = System.nanoTime();
         nextIndex.clear();
         matchIndex.clear();
         long initialNext = lastLogIndexLocked() + 1;
