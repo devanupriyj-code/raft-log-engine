@@ -72,4 +72,31 @@ class RaftStateStoreTest {
                     .isInstanceOf(IOException.class);
         }
     }
+
+    @Test
+    void deletesOrphanedTempFileWhenSaveFailsMidWrite() throws IOException {
+        Path statePath = tempDir.resolve("node-fail/raft-state.bin");
+        Path tmpPath = tempDir.resolve("node-fail/raft-state.bin.tmp");
+
+        // Persist an initial valid state first
+        try (RaftStateStore initial = FileRaftStateStore.open(statePath)) {
+            initial.save(new RaftState(2L, Optional.of("node-1")));
+        }
+
+        // Simulate partial write + fsync IOException on the .tmp sibling
+        try (RaftStateStore faulty = FileRaftStateStore.openForTest(statePath, (tmp, buf) -> {
+            Files.write(tmp, new byte[]{0x52, 0x46});
+            throw new IOException("Simulated fsync failure");
+        })) {
+            assertThatThrownBy(() -> faulty.save(new RaftState(5L, Optional.of("node-2"))))
+                    .isInstanceOf(IOException.class)
+                    .hasMessageContaining("Simulated fsync failure");
+        }
+
+        // Temp file must be cleaned up and prior committed state must remain intact
+        assertThat(tmpPath).doesNotExist();
+        try (RaftStateStore reopened = FileRaftStateStore.open(statePath)) {
+            assertThat(reopened.load()).isEqualTo(new RaftState(2L, Optional.of("node-1")));
+        }
+    }
 }
