@@ -7,11 +7,13 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
@@ -58,6 +60,7 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
     // Volatile state on leaders
     private final Map<String, Long> nextIndex = new HashMap<>();
     private final Map<String, Long> matchIndex = new HashMap<>();
+    private final Set<String> inFlightReplicationPeers = new HashSet<>();
     private final TreeMap<Long, CompletableFuture<Long>> pendingProposals = new TreeMap<>();
 
     private ScheduledExecutorService scheduler;
@@ -202,6 +205,9 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
             long lastLogIdx = lastLogIndexLocked();
 
             for (String peerId : config.peerIds()) {
+                if (!inFlightReplicationPeers.add(peerId)) {
+                    continue;
+                }
                 long peerNext = nextIndex.getOrDefault(peerId, lastLogIdx + 1);
 
                 // If the peer needs entries already compacted into our snapshot, ship InstallSnapshot.
@@ -235,27 +241,39 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
         }
 
         for (OutboundSnapshot call : outboundSnapshots) {
-            transport.sendInstallSnapshot(call.peerId(), call.request())
-                    .whenComplete((response, error) -> {
-                        if (error != null || response == null) {
-                            return;
-                        }
-                        handleInstallSnapshotResponse(
-                                call.peerId(),
-                                call.sentTerm(),
-                                call.request().lastIncludedIndex(),
-                                response);
-                    });
+            try {
+                transport.sendInstallSnapshot(call.peerId(), call.request())
+                        .whenComplete((response, error) -> {
+                            clearInFlightPeer(call.peerId());
+                            if (error != null || response == null) {
+                                return;
+                            }
+                            handleInstallSnapshotResponse(
+                                    call.peerId(),
+                                    call.sentTerm(),
+                                    call.request().lastIncludedIndex(),
+                                    response);
+                        });
+            } catch (RuntimeException e) {
+                clearInFlightPeer(call.peerId());
+                throw e;
+            }
         }
 
         for (OutboundAppend call : outboundAppends) {
-            transport.sendAppendEntries(call.peerId(), call.request())
-                    .whenComplete((response, error) -> {
-                        if (error != null || response == null) {
-                            return;
-                        }
-                        handleAppendEntriesResponse(call.peerId(), call.sentTerm(), response);
-                    });
+            try {
+                transport.sendAppendEntries(call.peerId(), call.request())
+                        .whenComplete((response, error) -> {
+                            clearInFlightPeer(call.peerId());
+                            if (error != null || response == null) {
+                                return;
+                            }
+                            handleAppendEntriesResponse(call.peerId(), call.sentTerm(), response);
+                        });
+            } catch (RuntimeException e) {
+                clearInFlightPeer(call.peerId());
+                throw e;
+            }
         }
     }
 
@@ -762,12 +780,22 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
         }
     }
 
+    private void clearInFlightPeer(String peerId) {
+        lock.lock();
+        try {
+            inFlightReplicationPeers.remove(peerId);
+        } finally {
+            lock.unlock();
+        }
+    }
+
     private void becomeLeaderLocked() {
         role = RaftRole.LEADER;
         leaderId = Optional.of(config.nodeId());
         nextHeartbeatNanos = System.nanoTime();
         nextIndex.clear();
         matchIndex.clear();
+        inFlightReplicationPeers.clear();
         long initialNext = lastLogIndexLocked() + 1;
         for (String peerId : config.peerIds()) {
             nextIndex.put(peerId, initialNext);
@@ -780,6 +808,7 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
         votedFor = Optional.empty();
         role = RaftRole.FOLLOWER;
         leaderId = newLeaderId;
+        inFlightReplicationPeers.clear();
         failPendingProposalsLocked();
         persistStateLocked();
         resetElectionDeadlineLocked();
