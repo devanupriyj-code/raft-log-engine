@@ -4,6 +4,7 @@
 ![Java 21](https://img.shields.io/badge/Java-21-ED8B00?logo=openjdk&logoColor=white)
 ![Maven](https://img.shields.io/badge/Maven-3.9%2B-C71A36?logo=apachemaven&logoColor=white)
 ![gRPC + Protobuf](https://img.shields.io/badge/Transport-gRPC%20%2B%20Protobuf-244C5A)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![GitHub Issues](https://img.shields.io/github/issues/devanupriyj-code/raft-log-engine)](https://github.com/devanupriyj-code/raft-log-engine/issues)
 
 A distributed, fault-tolerant, append-only log replication engine built from scratch in **Java 21** using pure Java NIO storage, the **Raft consensus algorithm**, and **gRPC + Protobuf** networking.
@@ -312,3 +313,9 @@ All **116 automated tests** across **17 test suites** and **6 modules** compile 
 
 - [Phase 1 Design Document](docs/design.md) — WAL binary framing, segment rollover, and crash-recovery invariants.
 - [Complete Code & Function Reference](docs/code-reference.md) — Exhaustive reference of every module, class, record, Protobuf schema, and function.
+
+---
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).

@@ -12,6 +12,13 @@
     <name>Raft Log Engine</name>
     <description>Distributed, fault-tolerant log replication engine built from scratch in Java 21 using Raft.</description>
 
+    <licenses>
+        <license>
+            <name>MIT License</name>
+            <url>https://opensource.org/licenses/MIT</url>
+        </license>
+    </licenses>
+
     <modules>
         <module>storage</module>
         <module>raft</module>
