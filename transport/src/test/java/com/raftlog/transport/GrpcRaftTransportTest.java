@@ -2,6 +2,8 @@ package com.raftlog.transport;
 
 import com.raftlog.raft.AppendEntriesRequest;
 import com.raftlog.raft.AppendEntriesResponse;
+import com.raftlog.raft.InstallSnapshotRequest;
+import com.raftlog.raft.InstallSnapshotResponse;
 import com.raftlog.raft.PeerAddress;
 import com.raftlog.raft.RaftRpcHandler;
 import com.raftlog.raft.RequestVoteRequest;
@@ -96,6 +98,56 @@ class GrpcRaftTransportTest {
                             new AppendEntriesRequest(1L, "n1", 0L, 0L, List.of(), 0L))
                     .get())
                     .isInstanceOf(ExecutionException.class);
+
+            assertThatThrownBy(() -> transport
+                    .sendInstallSnapshot("dead",
+                            new InstallSnapshotRequest(1L, "n1", 5L, 1L, new byte[]{1, 2}))
+                    .get())
+                    .isInstanceOf(ExecutionException.class);
+        }
+    }
+
+    @Test
+    void roundTripsInstallSnapshotWithEmptyAndBinaryPayloadsOverLoopbackGrpc() throws Exception {
+        AtomicReference<InstallSnapshotRequest> received = new AtomicReference<>();
+        RaftRpcHandler handler = new RaftRpcHandler() {
+            @Override
+            public RequestVoteResponse handleRequestVote(RequestVoteRequest request) {
+                return new RequestVoteResponse(request.term(), false);
+            }
+
+            @Override
+            public AppendEntriesResponse handleAppendEntries(AppendEntriesRequest request) {
+                return new AppendEntriesResponse(request.term(), false, 0L);
+            }
+
+            @Override
+            public InstallSnapshotResponse handleInstallSnapshot(InstallSnapshotRequest request) {
+                received.set(request);
+                return new InstallSnapshotResponse(request.term(), true);
+            }
+        };
+
+        try (GrpcRaftServer server = GrpcRaftServer.start(0, handler);
+             GrpcRaftTransport transport = new GrpcRaftTransport(
+                     Map.of("n2", new PeerAddress("n2", "127.0.0.1", server.port())),
+                     Duration.ofSeconds(2))) {
+
+            // Empty snapshot payload
+            InstallSnapshotRequest emptyReq = new InstallSnapshotRequest(3L, "n1", 10L, 2L, new byte[0]);
+            InstallSnapshotResponse emptyResp = transport.sendInstallSnapshot("n2", emptyReq).get();
+            assertThat(emptyResp).isEqualTo(new InstallSnapshotResponse(3L, true));
+            assertThat(received.get()).isEqualTo(emptyReq);
+
+            // Full 0..255 binary snapshot payload
+            byte[] binary = new byte[256];
+            for (int i = 0; i < 256; i++) {
+                binary[i] = (byte) i;
+            }
+            InstallSnapshotRequest binaryReq = new InstallSnapshotRequest(5L, "n1", 500L, 4L, binary);
+            InstallSnapshotResponse binaryResp = transport.sendInstallSnapshot("n2", binaryReq).get();
+            assertThat(binaryResp).isEqualTo(new InstallSnapshotResponse(5L, true));
+            assertThat(received.get()).isEqualTo(binaryReq);
         }
     }
 
