@@ -5,6 +5,7 @@ import com.raftlog.raft.RaftNode;
 import com.raftlog.storage.LogEntry;
 import com.raftlog.storage.RecordCodec;
 import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
 
 import java.io.ByteArrayOutputStream;
@@ -85,10 +86,10 @@ public final class RaftHttpServer implements AutoCloseable {
         httpServer.setExecutor(pool);
 
         RaftHttpServer instance = new RaftHttpServer(httpServer, pool, raftNode, broker, maxPayloadBytes);
-        httpServer.createContext("/health", instance::handleHealth);
-        httpServer.createContext("/status", instance::handleStatus);
-        httpServer.createContext("/append", instance::handleAppend);
-        httpServer.createContext("/read/", instance::handleRead);
+        httpServer.createContext("/health", safeHandle(instance::handleHealth));
+        httpServer.createContext("/status", safeHandle(instance::handleStatus));
+        httpServer.createContext("/append", safeHandle(instance::handleAppend));
+        httpServer.createContext("/read/", safeHandle(instance::handleRead));
         httpServer.start();
         return instance;
     }
@@ -163,6 +164,10 @@ public final class RaftHttpServer implements AutoCloseable {
                 String json = "{\"error\":\"NOT_LEADER\",\"leaderHint\":"
                         + jsonOptional(notLeader.leaderHint()) + "}";
                 sendJson(exchange, 503, json);
+            } else if (cause instanceof IllegalStateException) {
+                sendJson(exchange, 503, "{\"error\":\"SERVICE_UNAVAILABLE\"}");
+            } else if (cause instanceof IllegalArgumentException) {
+                sendJson(exchange, 400, "{\"error\":\"BAD_REQUEST\"}");
             } else {
                 sendJson(exchange, 500, "{\"error\":\"INTERNAL_ERROR\"}");
             }
@@ -212,6 +217,29 @@ public final class RaftHttpServer implements AutoCloseable {
             }
         } else {
             exchange.getResponseBody().close();
+        }
+    }
+
+    private static HttpHandler safeHandle(HttpHandler delegate) {
+        return exchange -> {
+            try {
+                delegate.handle(exchange);
+            } catch (IllegalStateException e) {
+                sendErrorIfHeadersNotSent(exchange, 503, "{\"error\":\"SERVICE_UNAVAILABLE\"}");
+            } catch (IllegalArgumentException e) {
+                sendErrorIfHeadersNotSent(exchange, 400, "{\"error\":\"BAD_REQUEST\"}");
+            } catch (RuntimeException e) {
+                sendErrorIfHeadersNotSent(exchange, 500, "{\"error\":\"INTERNAL_ERROR\"}");
+            } finally {
+                exchange.close();
+            }
+        };
+    }
+
+    private static void sendErrorIfHeadersNotSent(
+            HttpExchange exchange, int statusCode, String json) throws IOException {
+        if (exchange.getResponseCode() == -1) {
+            sendJson(exchange, statusCode, json);
         }
     }
 
