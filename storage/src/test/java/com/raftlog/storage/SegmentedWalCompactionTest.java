@@ -89,6 +89,19 @@ class SegmentedWalCompactionTest {
             assertThat(wal.read(4L)).contains(entries.get(3));
             assertThat(wal.readRange(4L, 6L)).containsExactlyElementsOf(entries.subList(3, 6));
         }
+
+        // Reopen using only the persisted snapshot boundary (lastIncludedIndex = 3) must succeed
+        try (SegmentedWal reopened = SegmentedWal.openWithSnapshotIndex(walDir, maxSegmentBytes, true, 3L)) {
+            assertThat(reopened.firstIndex()).isEqualTo(3L);
+            assertThat(reopened.lastIndex()).isEqualTo(6L);
+            assertThat(reopened.readRange(4L, 6L)).containsExactlyElementsOf(entries.subList(3, 6));
+        }
+
+        // Deleting [3,4] leaves baseIndex=5 > snapshotIndex+1 (4) and must fail fast
+        Files.delete(walDir.resolve(LogSegment.fileName(3L)));
+        assertThatThrownBy(() -> SegmentedWal.openWithSnapshotIndex(walDir, maxSegmentBytes, true, 3L))
+                .isInstanceOf(CorruptedRecordException.class)
+                .hasMessageContaining("Missing prefix segment");
     }
 
     @Test
