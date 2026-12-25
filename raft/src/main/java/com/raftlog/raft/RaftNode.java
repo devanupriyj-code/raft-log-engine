@@ -430,6 +430,9 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
                 Optional<LogEntry> existing = readUnchecked(incoming.index());
                 if (existing.isPresent()) {
                     if (existing.get().term() != incoming.term()) {
+                        if (incoming.index() <= commitIndex) {
+                            return new AppendEntriesResponse(currentTerm, false, commitIndex);
+                        }
                         truncateSuffixUnchecked(incoming.index());
                         appendBatchUnchecked(entries.subList(i, entries.size()));
                         break;
