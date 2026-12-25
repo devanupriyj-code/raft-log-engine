@@ -3,6 +3,7 @@ package com.raftlog.broker;
 import com.raftlog.raft.AppendEntriesRequest;
 import com.raftlog.raft.AppendEntriesResponse;
 import com.raftlog.raft.FileRaftStateStore;
+import com.raftlog.raft.FileSnapshotStore;
 import com.raftlog.raft.PeerAddress;
 import com.raftlog.raft.RaftConfig;
 import com.raftlog.raft.RaftNode;
@@ -10,6 +11,8 @@ import com.raftlog.raft.RaftRole;
 import com.raftlog.raft.RaftRpcHandler;
 import com.raftlog.raft.RequestVoteRequest;
 import com.raftlog.raft.RequestVoteResponse;
+import com.raftlog.raft.Snapshot;
+import com.raftlog.storage.LogEntry;
 import com.raftlog.storage.SegmentedWal;
 import com.raftlog.transport.GrpcRaftServer;
 import com.raftlog.transport.GrpcRaftTransport;
@@ -52,6 +55,28 @@ class RaftHttpServerTest {
 
         assertThatThrownBy(() -> RaftNodeServerMain.parsePeers("invalid-peer"))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void reopensNodeWalCleanlyAfterSnapshotCompactsInitialSegment() throws Exception {
+        Path nodeDir = tempDir.resolve("restarted-node");
+        Path walDir = nodeDir.resolve("wal");
+        FileSnapshotStore snapshotStore = FileSnapshotStore.open(nodeDir.resolve("snapshot.bin"));
+
+        try (SegmentedWal wal = SegmentedWal.open(walDir, 100L)) {
+            for (int i = 1; i <= 6; i++) {
+                wal.append(new LogEntry(1L, i, String.format("entry---%08d", i).getBytes(StandardCharsets.UTF_8)));
+            }
+            snapshotStore.save(new Snapshot(4L, 1L, "snap-state".getBytes(StandardCharsets.UTF_8)));
+            wal.truncatePrefix(4L);
+        }
+
+        // Restarting via RaftNodeServerMain.openWalForNode must use snapshot boundary instead of failing on baseIndex=1
+        try (SegmentedWal reopened = RaftNodeServerMain.openWalForNode(nodeDir, snapshotStore)) {
+            assertThat(reopened.firstIndex()).isEqualTo(5L);
+            assertThat(reopened.lastIndex()).isEqualTo(6L);
+            assertThat(reopened.read(5L)).isPresent();
+        }
     }
 
     @Test
