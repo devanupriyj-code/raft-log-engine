@@ -104,14 +104,48 @@ public final class SegmentedWal implements WriteAheadLog {
             long maxSegmentSizeBytes,
             boolean syncOnAppend,
             long expectedFirstIndex) throws IOException {
+        if (expectedFirstIndex < 1) {
+            throw new IllegalArgumentException(
+                    "expectedFirstIndex must be >= 1, got: " + expectedFirstIndex);
+        }
+        return openInternal(directory, maxSegmentSizeBytes, syncOnAppend, expectedFirstIndex, expectedFirstIndex);
+    }
+
+    /**
+     * Opens or creates a {@code SegmentedWal} using the latest persisted Raft snapshot boundary.
+     *
+     * <p>When {@code snapshotLastIncludedIndex == 0}, the first segment must start at index {@code 1}.
+     * When {@code snapshotLastIncludedIndex > 0}, any retained prefix segment with
+     * {@code 1 <= baseIndex <= snapshotLastIncludedIndex + 1} is valid (supporting mid-segment
+     * {@link #truncatePrefix(long)} retention), while a missing prefix segment starting past
+     * {@code snapshotLastIncludedIndex + 1} fails fast.
+     */
+    public static SegmentedWal openWithSnapshotIndex(
+            Path directory,
+            long maxSegmentSizeBytes,
+            boolean syncOnAppend,
+            long snapshotLastIncludedIndex) throws IOException {
+        if (snapshotLastIncludedIndex < 0) {
+            throw new IllegalArgumentException(
+                    "snapshotLastIncludedIndex must be >= 0, got: " + snapshotLastIncludedIndex);
+        }
+        if (snapshotLastIncludedIndex == 0L) {
+            return openInternal(directory, maxSegmentSizeBytes, syncOnAppend, 1L, 1L);
+        }
+        long maxAllowedFirst = snapshotLastIncludedIndex + 1L;
+        return openInternal(directory, maxSegmentSizeBytes, syncOnAppend, 1L, maxAllowedFirst);
+    }
+
+    private static SegmentedWal openInternal(
+            Path directory,
+            long maxSegmentSizeBytes,
+            boolean syncOnAppend,
+            long minAllowedFirstIndex,
+            long maxAllowedFirstIndex) throws IOException {
         Objects.requireNonNull(directory, "directory must not be null");
         if (maxSegmentSizeBytes <= 0) {
             throw new IllegalArgumentException(
                     "maxSegmentSizeBytes must be > 0, got: " + maxSegmentSizeBytes);
-        }
-        if (expectedFirstIndex < 1) {
-            throw new IllegalArgumentException(
-                    "expectedFirstIndex must be >= 1, got: " + expectedFirstIndex);
         }
 
         Files.createDirectories(directory);
@@ -123,16 +157,17 @@ public final class SegmentedWal implements WriteAheadLog {
         try {
             List<SegmentFile> discovered = discoverSegmentFiles(directory);
             if (discovered.isEmpty()) {
-                Path initialPath = directory.resolve(LogSegment.fileName(expectedFirstIndex));
-                opened.add(LogSegment.open(initialPath, expectedFirstIndex, true));
+                Path initialPath = directory.resolve(LogSegment.fileName(maxAllowedFirstIndex));
+                opened.add(LogSegment.open(initialPath, maxAllowedFirstIndex, true));
                 syncDirectory(directory);
             } else {
                 SegmentFile first = discovered.getFirst();
-                if (first.baseIndex() != expectedFirstIndex) {
+                if (first.baseIndex() < minAllowedFirstIndex || first.baseIndex() > maxAllowedFirstIndex) {
                     throw new CorruptedRecordException(
                             Reason.INVALID_METADATA,
-                            "Missing prefix segment: expected first segment baseIndex "
-                                    + expectedFirstIndex + ", but found " + first.path().getFileName()
+                            "Missing prefix segment: expected first segment baseIndex in ["
+                                    + minAllowedFirstIndex + ", " + maxAllowedFirstIndex
+                                    + "], but found " + first.path().getFileName()
                                     + " (baseIndex=" + first.baseIndex() + ")");
                 }
 
