@@ -116,6 +116,42 @@ class RaftHttpServerTest {
     }
 
     @Test
+    void returns503CleanlyWithoutHangingWhenBrokerIsClosed() throws Exception {
+        RaftConfig singleNodeCfg = new RaftConfig(
+                "n1", List.of(), Duration.ofMillis(100), Duration.ofMillis(200), Duration.ofMillis(50));
+        try (RaftNode node = new RaftNode(
+                singleNodeCfg,
+                SegmentedWal.open(tempDir.resolve("closed-http-wal")),
+                FileRaftStateStore.open(tempDir.resolve("closed-http-state.bin")),
+                new GrpcRaftTransport(Map.of(), Duration.ofMillis(200)),
+                entry -> {})) {
+            LogBroker broker = new LogBroker(node);
+            try (RaftHttpServer http = RaftHttpServer.start(0, node, broker)) {
+                broker.close(); // simulate mid-shutdown closed broker
+                HttpClient client = HttpClient.newHttpClient();
+                String base = "http://127.0.0.1:" + http.port();
+
+                HttpResponse<String> health = client.send(
+                        HttpRequest.newBuilder(URI.create(base + "/health")).GET().build(),
+                        HttpResponse.BodyHandlers.ofString());
+                assertThat(health.statusCode()).isEqualTo(503);
+
+                HttpResponse<String> read = client.send(
+                        HttpRequest.newBuilder(URI.create(base + "/read/1")).GET().build(),
+                        HttpResponse.BodyHandlers.ofString());
+                assertThat(read.statusCode()).isEqualTo(503);
+
+                HttpResponse<String> append = client.send(
+                        HttpRequest.newBuilder(URI.create(base + "/append"))
+                                .POST(HttpRequest.BodyPublishers.ofString("data"))
+                                .build(),
+                        HttpResponse.BodyHandlers.ofString());
+                assertThat(append.statusCode()).isEqualTo(503);
+            }
+        }
+    }
+
+    @Test
     void servesHealthStatusAppendAndReadEndpointsAcrossLiveThreeNodeCluster() throws Exception {
         List<String> nodeIds = List.of("n1", "n2", "n3");
         Map<String, AtomicReference<RaftRpcHandler>> delegates = new HashMap<>();
