@@ -201,6 +201,59 @@ class RaftNodeReplicationTest {
     }
 
     @Test
+    void leaderDoesNotPileUpOverlappingReplicationRpcsToSlowPeer() throws IOException {
+        List<CompletableFuture<AppendEntriesResponse>> pendingToN2 = new ArrayList<>();
+        RaftTransport slowTransport = new RaftTransport() {
+            @Override
+            public CompletableFuture<RequestVoteResponse> sendRequestVote(
+                    String peerId, RequestVoteRequest request) {
+                return CompletableFuture.completedFuture(new RequestVoteResponse(request.term(), true));
+            }
+
+            @Override
+            public CompletableFuture<AppendEntriesResponse> sendAppendEntries(
+                    String peerId, AppendEntriesRequest request) {
+                CompletableFuture<AppendEntriesResponse> future = new CompletableFuture<>();
+                if ("n2".equals(peerId)) {
+                    pendingToN2.add(future);
+                } else {
+                    future.complete(new AppendEntriesResponse(request.term(), true, 0L));
+                }
+                return future;
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        RaftConfig cfg = new RaftConfig(
+                "n1", List.of("n2", "n3"),
+                Duration.ofMillis(150), Duration.ofMillis(300), Duration.ofMillis(50));
+
+        try (RaftNode leader = new RaftNode(
+                cfg,
+                SegmentedWal.open(tempDir.resolve("slow-n1-wal")),
+                FileRaftStateStore.open(tempDir.resolve("slow-n1-state.bin")),
+                slowTransport,
+                entry -> {})) {
+            leader.startElection();
+            assertThat(leader.role()).isEqualTo(RaftRole.LEADER);
+
+            // Repeated heartbeat ticks while n2's RPC is still in flight must not pile up duplicates
+            for (int i = 0; i < 5; i++) {
+                leader.sendHeartbeats();
+            }
+            assertThat(pendingToN2).hasSize(1);
+
+            // Once n2 responds, the next heartbeat dispatches a fresh RPC
+            pendingToN2.getFirst().complete(new AppendEntriesResponse(1L, true, 0L));
+            leader.sendHeartbeats();
+            assertThat(pendingToN2).hasSize(2);
+        }
+    }
+
+    @Test
     void partitionedOldLeaderCannotCommitAndCatchesUpAfterPartitionHeals() throws Exception {
         InMemoryNetwork net = new InMemoryNetwork();
         List<String> nodes = List.of("n1", "n2", "n3");
