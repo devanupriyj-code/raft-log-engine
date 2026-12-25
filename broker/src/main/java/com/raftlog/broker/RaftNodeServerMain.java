@@ -12,10 +12,12 @@ import com.raftlog.raft.RaftNode;
 import com.raftlog.raft.RaftRpcHandler;
 import com.raftlog.raft.RequestVoteRequest;
 import com.raftlog.raft.RequestVoteResponse;
+import com.raftlog.raft.Snapshot;
 import com.raftlog.storage.SegmentedWal;
 import com.raftlog.transport.GrpcRaftServer;
 import com.raftlog.transport.GrpcRaftTransport;
 
+import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.LinkedHashMap;
@@ -86,11 +88,13 @@ public final class RaftNodeServerMain {
                 Duration.ofMillis(electionMaxMs),
                 Duration.ofMillis(heartbeatMs));
 
+        FileSnapshotStore snapshotStore = FileSnapshotStore.open(dataDir.resolve("snapshot.bin"));
+        SegmentedWal wal = openWalForNode(dataDir, snapshotStore);
         RaftNode raftNode = new RaftNode(
                 config,
-                SegmentedWal.open(dataDir.resolve("wal")),
+                wal,
                 FileRaftStateStore.open(dataDir.resolve("raft-state.bin")),
-                FileSnapshotStore.open(dataDir.resolve("snapshot.bin")),
+                snapshotStore,
                 new GrpcRaftTransport(peers, Duration.ofMillis(500)),
                 entry -> {});
         rpcDelegate.set(raftNode);
@@ -117,6 +121,21 @@ public final class RaftNodeServerMain {
         }, "raft-shutdown"));
 
         shutdownLatch.await();
+    }
+
+    /**
+     * Loads any persisted snapshot boundary first so restarting a node after WAL prefix compaction
+     * succeeds without failing the missing-prefix check.
+     */
+    static SegmentedWal openWalForNode(Path dataDir, FileSnapshotStore snapshotStore) throws IOException {
+        long snapshotIndex = snapshotStore.load()
+                .map(Snapshot::lastIncludedIndex)
+                .orElse(0L);
+        return SegmentedWal.openWithSnapshotIndex(
+                dataDir.resolve("wal"),
+                SegmentedWal.DEFAULT_MAX_SEGMENT_SIZE_BYTES,
+                true,
+                snapshotIndex);
     }
 
     /**
