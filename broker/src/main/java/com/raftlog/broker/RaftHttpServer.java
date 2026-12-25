@@ -3,10 +3,13 @@ package com.raftlog.broker;
 import com.raftlog.raft.NotLeaderException;
 import com.raftlog.raft.RaftNode;
 import com.raftlog.storage.LogEntry;
+import com.raftlog.storage.RecordCodec;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
@@ -38,34 +41,50 @@ public final class RaftHttpServer implements AutoCloseable {
     private final ExecutorService executor;
     private final RaftNode raftNode;
     private final LogBroker broker;
+    private final int maxPayloadBytes;
     private volatile boolean closed;
 
     private RaftHttpServer(
             HttpServer server,
             ExecutorService executor,
             RaftNode raftNode,
-            LogBroker broker) {
+            LogBroker broker,
+            int maxPayloadBytes) {
         this.server = server;
         this.executor = executor;
         this.raftNode = raftNode;
         this.broker = broker;
+        this.maxPayloadBytes = maxPayloadBytes;
     }
 
     /**
-     * Starts an HTTP server bound to {@code port} (pass {@code 0} for an ephemeral port).
+     * Starts an HTTP server bound to {@code port} (pass {@code 0} for an ephemeral port) with
+     * the default maximum append payload size ({@link RecordCodec#MAX_PAYLOAD_BYTES}).
      */
     public static RaftHttpServer start(int port, RaftNode raftNode, LogBroker broker) throws IOException {
+        return start(port, raftNode, broker, RecordCodec.MAX_PAYLOAD_BYTES);
+    }
+
+    /**
+     * Starts an HTTP server bound to {@code port} with an explicit maximum append payload limit.
+     */
+    public static RaftHttpServer start(
+            int port, RaftNode raftNode, LogBroker broker, int maxPayloadBytes) throws IOException {
         Objects.requireNonNull(raftNode, "raftNode must not be null");
         Objects.requireNonNull(broker, "broker must not be null");
         if (port < 0 || port > 65535) {
             throw new IllegalArgumentException("port must be in [0, 65535], got: " + port);
+        }
+        if (maxPayloadBytes < 1 || maxPayloadBytes > RecordCodec.MAX_PAYLOAD_BYTES) {
+            throw new IllegalArgumentException(
+                    "maxPayloadBytes must be in [1, " + RecordCodec.MAX_PAYLOAD_BYTES + "], got: " + maxPayloadBytes);
         }
 
         HttpServer httpServer = HttpServer.create(new InetSocketAddress(port), 0);
         ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
         httpServer.setExecutor(pool);
 
-        RaftHttpServer instance = new RaftHttpServer(httpServer, pool, raftNode, broker);
+        RaftHttpServer instance = new RaftHttpServer(httpServer, pool, raftNode, broker, maxPayloadBytes);
         httpServer.createContext("/health", instance::handleHealth);
         httpServer.createContext("/status", instance::handleStatus);
         httpServer.createContext("/append", instance::handleAppend);
@@ -127,7 +146,11 @@ public final class RaftHttpServer implements AutoCloseable {
             return;
         }
 
-        byte[] payload = exchange.getRequestBody().readAllBytes();
+        byte[] payload = readBoundedBytes(exchange.getRequestBody(), maxPayloadBytes);
+        if (payload == null) {
+            sendJson(exchange, 413, "{\"error\":\"PAYLOAD_TOO_LARGE\"}");
+            return;
+        }
         try {
             long offset = broker.append(payload)
                     .get(APPEND_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
@@ -190,6 +213,21 @@ public final class RaftHttpServer implements AutoCloseable {
         } else {
             exchange.getResponseBody().close();
         }
+    }
+
+    private static byte[] readBoundedBytes(InputStream input, int maxBytes) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(maxBytes, 8192));
+        byte[] chunk = new byte[8192];
+        int total = 0;
+        int read;
+        while ((read = input.read(chunk)) != -1) {
+            total += read;
+            if (total > maxBytes) {
+                return null;
+            }
+            out.write(chunk, 0, read);
+        }
+        return out.toByteArray();
     }
 
     private static void sendJson(HttpExchange exchange, int statusCode, String json) throws IOException {

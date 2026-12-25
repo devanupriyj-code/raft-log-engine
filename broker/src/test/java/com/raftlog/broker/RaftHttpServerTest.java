@@ -80,6 +80,42 @@ class RaftHttpServerTest {
     }
 
     @Test
+    void rejectsOversizedAppendPayloadWith413() throws Exception {
+        RaftConfig singleNodeCfg = new RaftConfig(
+                "n1", List.of(), Duration.ofMillis(100), Duration.ofMillis(200), Duration.ofMillis(50));
+        try (RaftNode node = new RaftNode(
+                singleNodeCfg,
+                SegmentedWal.open(tempDir.resolve("cap-http-wal")),
+                FileRaftStateStore.open(tempDir.resolve("cap-http-state.bin")),
+                new GrpcRaftTransport(Map.of(), Duration.ofMillis(200)),
+                entry -> {});
+             LogBroker broker = new LogBroker(node);
+             RaftHttpServer http = RaftHttpServer.start(0, node, broker, 64)) {
+
+            node.startElection(); // single-node immediate leader
+            HttpClient client = HttpClient.newHttpClient();
+            String base = "http://127.0.0.1:" + http.port();
+
+            // Exact limit (64 bytes) succeeds
+            HttpResponse<String> ok = client.send(
+                    HttpRequest.newBuilder(URI.create(base + "/append"))
+                            .POST(HttpRequest.BodyPublishers.ofByteArray(new byte[64]))
+                            .build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(ok.statusCode()).isEqualTo(200);
+
+            // Exceeding limit (65 bytes) returns 413 Payload Too Large
+            HttpResponse<String> tooLarge = client.send(
+                    HttpRequest.newBuilder(URI.create(base + "/append"))
+                            .POST(HttpRequest.BodyPublishers.ofByteArray(new byte[65]))
+                            .build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(tooLarge.statusCode()).isEqualTo(413);
+            assertThat(tooLarge.body()).contains("PAYLOAD_TOO_LARGE");
+        }
+    }
+
+    @Test
     void servesHealthStatusAppendAndReadEndpointsAcrossLiveThreeNodeCluster() throws Exception {
         List<String> nodeIds = List.of("n1", "n2", "n3");
         Map<String, AtomicReference<RaftRpcHandler>> delegates = new HashMap<>();
