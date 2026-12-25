@@ -35,16 +35,29 @@ public final class FileRaftStateStore implements RaftStateStore {
     private static final int MIN_BODY_SIZE = Long.BYTES + Integer.BYTES;
     private static final int MIN_FILE_SIZE = HEADER_SIZE + MIN_BODY_SIZE;
 
+    @FunctionalInterface
+    interface TempFileWriter {
+        void writeAndSync(Path tmpPath, ByteBuffer buf) throws IOException;
+    }
+
     private final Path filePath;
+    private final TempFileWriter tempFileWriter;
     private boolean closed;
 
-    private FileRaftStateStore(Path filePath) {
+    private FileRaftStateStore(Path filePath, TempFileWriter tempFileWriter) {
         this.filePath = filePath;
+        this.tempFileWriter = tempFileWriter;
     }
 
     public static FileRaftStateStore open(Path filePath) {
         Objects.requireNonNull(filePath, "filePath must not be null");
-        return new FileRaftStateStore(filePath);
+        return new FileRaftStateStore(filePath, FileRaftStateStore::writeAndSyncTemp);
+    }
+
+    static FileRaftStateStore openForTest(Path filePath, TempFileWriter tempFileWriter) {
+        Objects.requireNonNull(filePath, "filePath must not be null");
+        Objects.requireNonNull(tempFileWriter, "tempFileWriter must not be null");
+        return new FileRaftStateStore(filePath, tempFileWriter);
     }
 
     @Override
@@ -123,6 +136,23 @@ public final class FileRaftStateStore implements RaftStateStore {
         buf.position(0);
 
         Path tmpPath = filePath.resolveSibling(filePath.getFileName().toString() + ".tmp");
+        try {
+            tempFileWriter.writeAndSync(tmpPath, buf);
+            Files.move(tmpPath, filePath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException | RuntimeException e) {
+            try {
+                Files.deleteIfExists(tmpPath);
+            } catch (IOException suppressed) {
+                e.addSuppressed(suppressed);
+            }
+            throw e;
+        }
+        if (parent != null) {
+            syncDirectory(parent);
+        }
+    }
+
+    private static void writeAndSyncTemp(Path tmpPath, ByteBuffer buf) throws IOException {
         try (FileChannel ch = FileChannel.open(
                 tmpPath,
                 StandardOpenOption.CREATE,
@@ -135,11 +165,6 @@ public final class FileRaftStateStore implements RaftStateStore {
                 }
             }
             ch.force(true);
-        }
-
-        Files.move(tmpPath, filePath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        if (parent != null) {
-            syncDirectory(parent);
         }
     }
 

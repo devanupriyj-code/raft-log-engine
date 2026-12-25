@@ -80,4 +80,30 @@ class SnapshotStoreTest {
             assertThatThrownBy(reopened::load).isInstanceOf(IOException.class);
         }
     }
+
+    @Test
+    void deletesOrphanedTempFileWhenSaveFailsMidWrite() throws IOException {
+        Path snapshotPath = tempDir.resolve("node-fail/snapshot.bin");
+        Path tmpPath = tempDir.resolve("node-fail/snapshot.bin.tmp");
+        Snapshot initialSnap = new Snapshot(10L, 2L, "committed-v1".getBytes(StandardCharsets.UTF_8));
+
+        try (SnapshotStore initial = FileSnapshotStore.open(snapshotPath)) {
+            initial.save(initialSnap);
+        }
+
+        try (SnapshotStore faulty = FileSnapshotStore.openForTest(snapshotPath, (tmp, buf) -> {
+            Files.write(tmp, new byte[]{0x52, 0x46, 0x53});
+            throw new IOException("Simulated disk full");
+        })) {
+            Snapshot next = new Snapshot(20L, 3L, "aborted-v2".getBytes(StandardCharsets.UTF_8));
+            assertThatThrownBy(() -> faulty.save(next))
+                    .isInstanceOf(IOException.class)
+                    .hasMessageContaining("Simulated disk full");
+        }
+
+        assertThat(tmpPath).doesNotExist();
+        try (SnapshotStore reopened = FileSnapshotStore.open(snapshotPath)) {
+            assertThat(reopened.load()).contains(initialSnap);
+        }
+    }
 }
