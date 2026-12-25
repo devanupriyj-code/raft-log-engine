@@ -53,74 +53,134 @@ public final class RaftNodeServerMain {
         long electionMaxMs = Long.parseLong(env("ELECTION_TIMEOUT_MAX_MS", "600"));
         long heartbeatMs = Long.parseLong(env("HEARTBEAT_INTERVAL_MS", "100"));
 
-        AtomicReference<RaftRpcHandler> rpcDelegate = new AtomicReference<>();
-        GrpcRaftServer grpcServer = GrpcRaftServer.start(raftPort, new RaftRpcHandler() {
-            @Override
-            public RequestVoteResponse handleRequestVote(RequestVoteRequest request) {
-                RaftRpcHandler target = rpcDelegate.get();
-                return (target == null)
-                        ? new RequestVoteResponse(0L, false)
-                        : target.handleRequestVote(request);
-            }
-
-            @Override
-            public AppendEntriesResponse handleAppendEntries(AppendEntriesRequest request) {
-                RaftRpcHandler target = rpcDelegate.get();
-                return (target == null)
-                        ? new AppendEntriesResponse(0L, false, 0L)
-                        : target.handleAppendEntries(request);
-            }
-
-            @Override
-            public InstallSnapshotResponse handleInstallSnapshot(InstallSnapshotRequest request) {
-                RaftRpcHandler target = rpcDelegate.get();
-                return (target == null)
-                        ? new InstallSnapshotResponse(0L, false)
-                        : target.handleInstallSnapshot(request);
-            }
-        });
-
-        List<String> peerIds = List.copyOf(peers.keySet());
-        RaftConfig config = new RaftConfig(
-                nodeId,
-                peerIds,
-                Duration.ofMillis(electionMinMs),
-                Duration.ofMillis(electionMaxMs),
-                Duration.ofMillis(heartbeatMs));
-
-        FileSnapshotStore snapshotStore = FileSnapshotStore.open(dataDir.resolve("snapshot.bin"));
-        SegmentedWal wal = openWalForNode(dataDir, snapshotStore);
-        RaftNode raftNode = new RaftNode(
-                config,
-                wal,
-                FileRaftStateStore.open(dataDir.resolve("raft-state.bin")),
-                snapshotStore,
-                new GrpcRaftTransport(peers, Duration.ofMillis(500)),
-                entry -> {});
-        rpcDelegate.set(raftNode);
-
-        LogBroker broker = new LogBroker(raftNode);
-        RaftHttpServer httpServer = RaftHttpServer.start(httpPort, raftNode, broker);
-        raftNode.start();
+        RunningNode running = startNode(
+                nodeId, raftPort, httpPort, dataDir, peers, electionMinMs, electionMaxMs, heartbeatMs);
 
         System.out.printf(
                 "Raft node %s started (gRPC=%d, HTTP=%d, dataDir=%s, peers=%s)%n",
-                nodeId, grpcServer.port(), httpServer.port(), dataDir, peerIds);
+                nodeId, running.grpcServer().port(), running.httpServer().port(), dataDir, List.copyOf(peers.keySet()));
 
         CountDownLatch shutdownLatch = new CountDownLatch(1);
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            httpServer.close();
-            broker.close();
-            grpcServer.close();
-            try {
-                raftNode.close();
-            } catch (Exception ignored) {
-                // Best-effort cleanup during JVM shutdown
-            }
+            running.close();
             shutdownLatch.countDown();
         }, "raft-shutdown"));
 
         shutdownLatch.await();
+    }
+
+    /**
+     * Starts a complete node stack (gRPC peer server, WAL/state/snapshot stores, {@link RaftNode},
+     * {@link LogBroker}, and {@link RaftHttpServer}), closing every already-initialized resource if
+     * any step fails so no Netty/scheduler threads or WAL locks are leaked.
+     */
+    static RunningNode startNode(
+            String nodeId,
+            int raftPort,
+            int httpPort,
+            Path dataDir,
+            Map<String, PeerAddress> peers,
+            long electionMinMs,
+            long electionMaxMs,
+            long heartbeatMs) throws IOException {
+        GrpcRaftServer grpcServer = null;
+        FileSnapshotStore snapshotStore = null;
+        SegmentedWal wal = null;
+        FileRaftStateStore stateStore = null;
+        GrpcRaftTransport transport = null;
+        RaftNode raftNode = null;
+        LogBroker broker = null;
+        RaftHttpServer httpServer = null;
+
+        try {
+            AtomicReference<RaftRpcHandler> rpcDelegate = new AtomicReference<>();
+            grpcServer = GrpcRaftServer.start(raftPort, new RaftRpcHandler() {
+                @Override
+                public RequestVoteResponse handleRequestVote(RequestVoteRequest request) {
+                    RaftRpcHandler target = rpcDelegate.get();
+                    return (target == null)
+                            ? new RequestVoteResponse(0L, false)
+                            : target.handleRequestVote(request);
+                }
+
+                @Override
+                public AppendEntriesResponse handleAppendEntries(AppendEntriesRequest request) {
+                    RaftRpcHandler target = rpcDelegate.get();
+                    return (target == null)
+                            ? new AppendEntriesResponse(0L, false, 0L)
+                            : target.handleAppendEntries(request);
+                }
+
+                @Override
+                public InstallSnapshotResponse handleInstallSnapshot(InstallSnapshotRequest request) {
+                    RaftRpcHandler target = rpcDelegate.get();
+                    return (target == null)
+                            ? new InstallSnapshotResponse(0L, false)
+                            : target.handleInstallSnapshot(request);
+                }
+            });
+
+            List<String> peerIds = List.copyOf(peers.keySet());
+            RaftConfig config = new RaftConfig(
+                    nodeId,
+                    peerIds,
+                    Duration.ofMillis(electionMinMs),
+                    Duration.ofMillis(electionMaxMs),
+                    Duration.ofMillis(heartbeatMs));
+
+            snapshotStore = FileSnapshotStore.open(dataDir.resolve("snapshot.bin"));
+            wal = openWalForNode(dataDir, snapshotStore);
+            stateStore = FileRaftStateStore.open(dataDir.resolve("raft-state.bin"));
+            transport = new GrpcRaftTransport(peers, Duration.ofMillis(500));
+            raftNode = new RaftNode(config, wal, stateStore, snapshotStore, transport, entry -> {});
+            rpcDelegate.set(raftNode);
+
+            broker = new LogBroker(raftNode);
+            httpServer = RaftHttpServer.start(httpPort, raftNode, broker);
+            raftNode.start();
+            return new RunningNode(grpcServer, raftNode, broker, httpServer);
+        } catch (IOException | RuntimeException e) {
+            closeQuietly(httpServer, e);
+            closeQuietly(broker, e);
+            closeQuietly(grpcServer, e);
+            if (raftNode != null) {
+                closeQuietly(raftNode, e);
+            } else {
+                closeQuietly(transport, e);
+                closeQuietly(stateStore, e);
+                closeQuietly(wal, e);
+                closeQuietly(snapshotStore, e);
+            }
+            throw e;
+        }
+    }
+
+    private static void closeQuietly(AutoCloseable resource, Throwable primary) {
+        if (resource == null) {
+            return;
+        }
+        try {
+            resource.close();
+        } catch (Exception suppressed) {
+            if (primary != null) {
+                primary.addSuppressed(suppressed);
+            }
+        }
+    }
+
+    record RunningNode(
+            GrpcRaftServer grpcServer,
+            RaftNode raftNode,
+            LogBroker broker,
+            RaftHttpServer httpServer) implements AutoCloseable {
+
+        @Override
+        public void close() {
+            closeQuietly(httpServer, null);
+            closeQuietly(broker, null);
+            closeQuietly(grpcServer, null);
+            closeQuietly(raftNode, null);
+        }
     }
 
     /**
