@@ -439,11 +439,44 @@ class LogSegmentTest {
         }
     }
 
+    @Test
+    void readRangeUsesSingleContiguousChannelReadAndDetectsBitRot() throws IOException {
+        Path segPath = tempDir.resolve(LogSegment.fileName(1L));
+        FileChannel raw = FileChannel.open(segPath,
+                StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
+        FaultInjectingFileChannel faulty = new FaultInjectingFileChannel(raw);
+
+        List<LogEntry> all = new java.util.ArrayList<>();
+        for (int i = 1; i <= 20; i++) {
+            all.add(entry(1L, i, "range-entry-" + i));
+        }
+
+        long offsetInsideEntry10;
+        try (LogSegment segment = LogSegment.openWithChannel(segPath, 1L, faulty, true)) {
+            segment.appendBatch(all.subList(0, 10), true);
+            offsetInsideEntry10 = segment.sizeBytes() - 1;
+            segment.appendBatch(all.subList(10, 20), true);
+
+            faulty.positionalReadCalls = 0;
+            List<LogEntry> slice = segment.readRange(3L, 18L);
+            assertThat(slice).containsExactlyElementsOf(all.subList(2, 18));
+            assertThat(faulty.positionalReadCalls).isEqualTo(1);
+
+            // Corrupt a byte inside entry #10 and verify contiguous readRange still catches bit-rot
+            flipByte(segPath, offsetInsideEntry10);
+            assertThatThrownBy(() -> segment.readRange(3L, 18L))
+                    .isInstanceOf(CorruptedRecordException.class)
+                    .extracting(e -> ((CorruptedRecordException) e).reason())
+                    .isEqualTo(Reason.CRC_MISMATCH);
+        }
+    }
+
     private static final class FaultInjectingFileChannel extends FileChannel {
         private final FileChannel delegate;
         int failNextWriteAfterBytes = -1;
         boolean failNextForce;
         boolean failNextTruncate;
+        int positionalReadCalls;
 
         private FaultInjectingFileChannel(FileChannel delegate) {
             this.delegate = delegate;
@@ -531,6 +564,7 @@ class LogSegmentTest {
 
         @Override
         public int read(ByteBuffer dst, long position) throws IOException {
+            positionalReadCalls++;
             return delegate.read(dst, position);
         }
 

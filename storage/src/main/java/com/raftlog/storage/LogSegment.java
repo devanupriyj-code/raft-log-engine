@@ -39,6 +39,7 @@ public final class LogSegment implements AutoCloseable {
 
     public static final String FILE_EXTENSION = ".wal";
     private static final int INITIAL_OFFSET_CAPACITY = 1024;
+    private static final int MAX_RANGE_READ_CHUNK_BYTES = 16 * 1024 * 1024;
 
     private final Path path;
     private final long baseIndex;
@@ -284,7 +285,9 @@ public final class LogSegment implements AutoCloseable {
     }
 
     /**
-     * Reads all entries in {@code [fromIndex, toIndexInclusive]} that reside within this segment.
+     * Reads all entries in {@code [fromIndex, toIndexInclusive]} that reside within this segment
+     * using contiguous {@link FileChannel} reads (chunked at 16 MiB for very large ranges) and
+     * verifies every entry's CRC32 checksum.
      */
     public List<LogEntry> readRange(long fromIndex, long toIndexInclusive) throws IOException {
         ensureOpen();
@@ -304,12 +307,55 @@ public final class LogSegment implements AutoCloseable {
             return List.of();
         }
 
-        int count = Math.toIntExact(end - start + 1);
-        List<LogEntry> result = new ArrayList<>(count);
-        for (long idx = start; idx <= end; idx++) {
-            result.add(read(idx).orElseThrow());
+        int startSlot = Math.toIntExact(start - baseIndex);
+        int endSlot = Math.toIntExact(end - baseIndex);
+        List<LogEntry> result = new ArrayList<>(endSlot - startSlot + 1);
+
+        int slot = startSlot;
+        while (slot <= endSlot) {
+            int chunkStartSlot = slot;
+            long chunkStartOffset = offsets[chunkStartSlot];
+            long chunkEndOffset = nextOffsetForSlot(chunkStartSlot);
+            slot++;
+
+            while (slot <= endSlot) {
+                long candidateEnd = nextOffsetForSlot(slot);
+                if (candidateEnd - chunkStartOffset > MAX_RANGE_READ_CHUNK_BYTES) {
+                    break;
+                }
+                chunkEndOffset = candidateEnd;
+                slot++;
+            }
+
+            int chunkBytes = Math.toIntExact(chunkEndOffset - chunkStartOffset);
+            ByteBuffer chunkBuf = ByteBuffer.allocate(chunkBytes).order(ByteOrder.BIG_ENDIAN);
+            int bytesRead = readFully(channel, chunkBuf, chunkStartOffset);
+            if (bytesRead < chunkBytes) {
+                throw new CorruptedRecordException(
+                        Reason.TRUNCATED_BODY,
+                        "Unexpected EOF reading range starting at index " + (baseIndex + chunkStartSlot)
+                                + " (offset " + chunkStartOffset + "): expected " + chunkBytes
+                                + " bytes, read " + bytesRead);
+            }
+            chunkBuf.flip();
+
+            for (int i = chunkStartSlot; i < slot; i++) {
+                long expectedIndex = baseIndex + i;
+                LogEntry entry = RecordCodec.decode(chunkBuf);
+                if (entry.index() != expectedIndex) {
+                    throw new CorruptedRecordException(
+                            Reason.INVALID_METADATA,
+                            "Index mismatch at offset " + offsets[i] + ": expected "
+                                    + expectedIndex + ", got " + entry.index());
+                }
+                result.add(entry);
+            }
         }
         return result;
+    }
+
+    private long nextOffsetForSlot(int slot) {
+        return (slot + 1 < entryCount) ? offsets[slot + 1] : writePosition;
     }
 
     /**
