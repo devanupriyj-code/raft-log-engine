@@ -19,6 +19,8 @@ import com.raftlog.transport.GrpcRaftTransport;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
+import java.net.ServerSocket;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -76,6 +78,31 @@ class RaftHttpServerTest {
             assertThat(reopened.firstIndex()).isEqualTo(5L);
             assertThat(reopened.lastIndex()).isEqualTo(6L);
             assertThat(reopened.read(5L)).isPresent();
+        }
+    }
+
+    @Test
+    void cleansUpGrpcServerAndWalLockWhenHttpBindFailsDuringStartup() throws Exception {
+        Path nodeDir = tempDir.resolve("partial-startup-node");
+        int raftPort;
+        try (ServerSocket freeRaft = new ServerSocket(0)) {
+            raftPort = freeRaft.getLocalPort();
+        }
+
+        // Hold an HTTP port open to force RaftHttpServer.start() to fail after gRPC & WAL opened
+        try (ServerSocket occupiedHttp = new ServerSocket(0)) {
+            int busyHttpPort = occupiedHttp.getLocalPort();
+            assertThatThrownBy(() -> RaftNodeServerMain.startNode(
+                    "node-fail", raftPort, busyHttpPort, nodeDir, Map.of(), 300L, 600L, 100L))
+                    .isInstanceOf(IOException.class);
+        }
+
+        // gRPC port and WAL exclusive directory lock must both be released cleanly
+        try (ServerSocket reboundRaft = new ServerSocket(raftPort)) {
+            assertThat(reboundRaft.getLocalPort()).isEqualTo(raftPort);
+        }
+        try (SegmentedWal wal = SegmentedWal.open(nodeDir.resolve("wal"))) {
+            assertThat(wal.lastIndex()).isZero();
         }
     }
 
