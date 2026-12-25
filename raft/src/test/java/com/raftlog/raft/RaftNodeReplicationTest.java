@@ -179,6 +179,28 @@ class RaftNodeReplicationTest {
     }
 
     @Test
+    void followerNeverTruncatesAlreadyCommittedEntriesOnConflictingRpc() throws IOException {
+        InMemoryNetwork net = new InMemoryNetwork();
+        List<String> nodes = List.of("n1", "n2", "n3");
+        LogEntry committed1 = new LogEntry(1L, 1L, bytes("committed-1"));
+        LogEntry committed2 = new LogEntry(1L, 2L, bytes("committed-2"));
+
+        try (RaftNode follower = createNode("n2", nodes, net, new ArrayList<>())) {
+            AppendEntriesResponse initial = follower.handleAppendEntries(new AppendEntriesRequest(
+                    1L, "n1", 0L, 0L, List.of(committed1, committed2), 2L));
+            assertThat(initial.success()).isTrue();
+            assertThat(follower.commitIndex()).isEqualTo(2L);
+
+            // Rogue conflicting RPC attempting to overwrite already-committed index 2 must be rejected
+            AppendEntriesResponse rogue = follower.handleAppendEntries(new AppendEntriesRequest(
+                    3L, "n3", 1L, 1L, List.of(new LogEntry(3L, 2L, bytes("corrupted-overwrite"))), 2L));
+            assertThat(rogue.success()).isFalse();
+            assertThat(follower.commitIndex()).isEqualTo(2L);
+            assertThat(follower.readCommitted(2L)).contains(committed2);
+        }
+    }
+
+    @Test
     void partitionedOldLeaderCannotCommitAndCatchesUpAfterPartitionHeals() throws Exception {
         InMemoryNetwork net = new InMemoryNetwork();
         List<String> nodes = List.of("n1", "n2", "n3");
