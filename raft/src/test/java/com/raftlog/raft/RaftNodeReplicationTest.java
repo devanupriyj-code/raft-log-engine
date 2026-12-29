@@ -14,6 +14,8 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
@@ -483,7 +485,7 @@ class RaftNodeReplicationTest {
     @Test
     void startedLeaderReplicatesProposeImmediatelyWithoutWaitingForHeartbeatInterval() throws Exception {
         InMemoryNetwork net = new InMemoryNetwork();
-        List<LogEntry> appliedN1 = new ArrayList<>();
+        List<LogEntry> appliedN1 = new CopyOnWriteArrayList<>();
 
         // Configure a very long heartbeat interval (10s) so waiting for the periodic tick would fail the 1s timeout
         RaftConfig slowHeartbeatN1 = new RaftConfig(
@@ -532,7 +534,71 @@ class RaftNodeReplicationTest {
             assertThat(n1.commitIndex()).isEqualTo(1L);
             assertThat(n2.lastLogIndex()).isEqualTo(1L);
             assertThat(n3.lastLogIndex()).isEqualTo(1L);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
+            while (n1.lastApplied() < 1L && System.nanoTime() < deadline) {
+                Thread.sleep(5);
+            }
+            assertThat(n1.lastApplied()).isEqualTo(1L);
             assertThat(appliedN1).containsExactly(new LogEntry(1L, 1L, bytes("immediate-replication")));
+        }
+    }
+
+    @Test
+    void slowStateMachineApplyRunsOnDedicatedWorkerWithoutBlockingIncomingRpcs() throws Exception {
+        InMemoryNetwork net = new InMemoryNetwork();
+        CountDownLatch applyStarted = new CountDownLatch(1);
+        CountDownLatch releaseApply = new CountDownLatch(1);
+        List<LogEntry> appliedFollower = new CopyOnWriteArrayList<>();
+
+        StateMachine slowStateMachine = entry -> {
+            if (entry.index() == 1L) {
+                applyStarted.countDown();
+                try {
+                    releaseApply.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            appliedFollower.add(entry);
+        };
+
+        RaftConfig followerCfg = new RaftConfig(
+                "n2", List.of("n1", "n3"),
+                Duration.ofSeconds(15), Duration.ofSeconds(30), Duration.ofSeconds(10));
+
+        try (RaftNode follower = new RaftNode(
+                followerCfg,
+                SegmentedWal.open(tempDir.resolve("slow-sm-n2-wal")),
+                FileRaftStateStore.open(tempDir.resolve("slow-sm-n2-state.bin")),
+                net.transportFor("n2"),
+                slowStateMachine)) {
+
+            follower.start();
+
+            // Commit entry #1 on follower -> dedicated applier worker enters slowStateMachine.apply()
+            LogEntry e1 = new LogEntry(1L, 1L, bytes("slow-entry-1"));
+            AppendEntriesResponse r1 = follower.handleAppendEntries(
+                    new AppendEntriesRequest(1L, "n1", 0L, 0L, List.of(e1), 1L));
+            assertThat(r1.success()).isTrue();
+            assertThat(applyStarted.await(2, TimeUnit.SECONDS)).isTrue();
+
+            // While stateMachine.apply() is blocked on entry #1, RaftNode.lock must remain free for RPCs!
+            LogEntry e2 = new LogEntry(1L, 2L, bytes("while-apply-blocked-2"));
+            AppendEntriesResponse heartbeatResp = follower.handleAppendEntries(
+                    new AppendEntriesRequest(1L, "n1", 1L, 1L, List.of(e2), 2L));
+            assertThat(heartbeatResp.success()).isTrue();
+            assertThat(heartbeatResp.matchIndex()).isEqualTo(2L);
+            assertThat(follower.commitIndex()).isEqualTo(2L);
+            assertThat(follower.lastApplied()).isZero();
+
+            // Unblock entry #1 and verify strict sequential application of [1, 2]
+            releaseApply.countDown();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (follower.lastApplied() < 2L && System.nanoTime() < deadline) {
+                Thread.sleep(5);
+            }
+            assertThat(follower.lastApplied()).isEqualTo(2L);
+            assertThat(appliedFollower).containsExactly(e1, e2);
         }
     }
 
