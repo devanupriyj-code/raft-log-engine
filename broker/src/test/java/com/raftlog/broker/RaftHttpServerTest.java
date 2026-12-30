@@ -107,6 +107,53 @@ class RaftHttpServerTest {
     }
 
     @Test
+    void escapesControlCharactersInNodeIdsAndLeaderHints() throws Exception {
+        String nodeId = "n\"\\\b\f\n\r\t\0\037 雪";
+        String escapedId = "n\\\"\\\\\\b\\f\\n\\r\\t\\u0000\\u001f 雪";
+        String leaderId = "leader\n1";
+        RaftConfig config = new RaftConfig(
+                nodeId, List.of(leaderId), Duration.ofMillis(100), Duration.ofMillis(200), Duration.ofMillis(50));
+        try (RaftNode node = new RaftNode(
+                config,
+                SegmentedWal.open(tempDir.resolve("wal")),
+                FileRaftStateStore.open(tempDir.resolve("state.bin")),
+                new GrpcRaftTransport(Map.of(), Duration.ofMillis(200)),
+                entry -> {});
+             LogBroker broker = new LogBroker(node);
+             RaftHttpServer http = RaftHttpServer.start(0, node, broker);
+             HttpClient client = HttpClient.newHttpClient()) {
+            node.handleAppendEntries(new AppendEntriesRequest(1L, leaderId, 0L, 0L, List.of(), 0L));
+            String base = "http://127.0.0.1:" + http.port();
+            for (String path : List.of("/health", "/status")) {
+                HttpResponse<String> response = client.send(
+                        HttpRequest.newBuilder(URI.create(base + path)).GET().build(),
+                        HttpResponse.BodyHandlers.ofString());
+                assertThat(response.statusCode()).isEqualTo(200);
+                assertThat(response.body()).contains(
+                        "\"nodeId\":\"" + escapedId + "\"", "\"leaderId\":\"leader\\n1\"");
+            }
+
+            HttpResponse<String> append = client.send(
+                    HttpRequest.newBuilder(URI.create(base + "/append"))
+                            .POST(HttpRequest.BodyPublishers.ofString("entry")).build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(append.statusCode()).isEqualTo(503);
+            assertThat(append.body()).isEqualTo("{\"error\":\"NOT_LEADER\",\"leaderHint\":\"leader\\n1\"}");
+            assertThat(append.headers().firstValue("X-Raft-Leader")).isEmpty();
+
+            // Non-ISO-8859-1 leader IDs (> U+00FF) must also keep the 503 JSON hint instead of throwing 400
+            node.handleAppendEntries(new AppendEntriesRequest(2L, "leader雪", 0L, 0L, List.of(), 0L));
+            HttpResponse<String> unicodeAppend = client.send(
+                    HttpRequest.newBuilder(URI.create(base + "/append"))
+                            .POST(HttpRequest.BodyPublishers.ofString("entry")).build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(unicodeAppend.statusCode()).isEqualTo(503);
+            assertThat(unicodeAppend.body()).isEqualTo("{\"error\":\"NOT_LEADER\",\"leaderHint\":\"leader雪\"}");
+            assertThat(unicodeAppend.headers().firstValue("X-Raft-Leader")).isEmpty();
+        }
+    }
+
+    @Test
     void rejectsOversizedAppendPayloadWith413() throws Exception {
         RaftConfig singleNodeCfg = new RaftConfig(
                 "n1", List.of(), Duration.ofMillis(100), Duration.ofMillis(200), Duration.ofMillis(50));

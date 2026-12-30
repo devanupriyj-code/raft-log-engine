@@ -15,6 +15,7 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.HexFormat;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ExecutionException;
@@ -159,8 +160,11 @@ public final class RaftHttpServer implements AutoCloseable {
         } catch (ExecutionException e) {
             Throwable cause = e.getCause();
             if (cause instanceof NotLeaderException notLeader) {
-                notLeader.leaderHint().ifPresent(
-                        hint -> exchange.getResponseHeaders().set("X-Raft-Leader", hint));
+                // Keep the 503 JSON hint even when the ID contains characters that cannot go in an HTTP header.
+                notLeader.leaderHint()
+                        .filter(hint -> hint.chars().allMatch(
+                                ch -> ch == '\t' || (ch >= 0x20 && ch <= 0xFF && ch != 0x7F)))
+                        .ifPresent(hint -> exchange.getResponseHeaders().set("X-Raft-Leader", hint));
                 String json = "{\"error\":\"NOT_LEADER\",\"leaderHint\":"
                         + jsonOptional(notLeader.leaderHint()) + "}";
                 sendJson(exchange, 503, json);
@@ -272,7 +276,25 @@ public final class RaftHttpServer implements AutoCloseable {
     }
 
     private static String jsonString(String value) {
-        String escaped = value.replace("\\", "\\\\").replace("\"", "\\\"");
-        return "\"" + escaped + "\"";
+        StringBuilder json = new StringBuilder(value.length() + 2).append('"');
+        for (int i = 0; i < value.length(); i++) {
+            char ch = value.charAt(i);
+            switch (ch) {
+                case '"', '\\' -> json.append('\\').append(ch);
+                case '\b' -> json.append("\\b");
+                case '\f' -> json.append("\\f");
+                case '\n' -> json.append("\\n");
+                case '\r' -> json.append("\\r");
+                case '\t' -> json.append("\\t");
+                default -> {
+                    if (ch < 0x20) {
+                        json.append("\\u").append(HexFormat.of().toHexDigits(ch));
+                    } else {
+                        json.append(ch);
+                    }
+                }
+            }
+        }
+        return json.append('"').toString();
     }
 }
