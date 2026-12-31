@@ -67,6 +67,8 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
     private final Map<String, Long> matchIndex = new HashMap<>();
     private final Set<String> inFlightReplicationPeers = new HashSet<>();
     private final TreeMap<Long, CompletableFuture<Long>> pendingProposals = new TreeMap<>();
+    private final TreeMap<Long, List<CompletableFuture<Long>>> pendingReadIndexes = new TreeMap<>();
+    private long leaderNoOpIndex = 0L;
 
     private ScheduledExecutorService scheduler;
     private Thread applierThread;
@@ -646,6 +648,161 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
         }
     }
 
+    /**
+     * Implements Raft §8 {@code ReadIndex} for linearizable reads: records the current commit
+     * barrier ({@code max(commitIndex, leaderNoOpIndex)}), confirms active leadership with a
+     * quorum round of heartbeats so a partitioned stale leader cannot serve stale data, and waits
+     * until {@code lastApplied >= readIndex}.
+     *
+     * @return a future completing with the confirmed {@code readIndex}, or failing with
+     *         {@link NotLeaderException} if this node is not (or ceases to be) leader, or
+     *         {@link IOException} if a quorum cannot be reached
+     */
+    public CompletableFuture<Long> readIndex() {
+        record HeartbeatProbe(String peerId, AppendEntriesRequest request) {
+        }
+
+        final long readTerm;
+        final long readIdx;
+        final List<HeartbeatProbe> probes;
+        ScheduledExecutorService immediateExecutor = null;
+
+        lock.lock();
+        try {
+            if (closed) {
+                return CompletableFuture.failedFuture(
+                        new IllegalStateException("RaftNode is closed: " + config.nodeId()));
+            }
+            if (role != RaftRole.LEADER) {
+                return CompletableFuture.failedFuture(new NotLeaderException(leaderId));
+            }
+
+            readTerm = currentTerm;
+            readIdx = Math.max(commitIndex, leaderNoOpIndex);
+
+            if (config.quorumSize() == 1) {
+                if (lastApplied >= readIdx) {
+                    return CompletableFuture.completedFuture(readIdx);
+                }
+                CompletableFuture<Long> localFuture = new CompletableFuture<>();
+                pendingReadIndexes.computeIfAbsent(readIdx, k -> new ArrayList<>()).add(localFuture);
+                return localFuture;
+            }
+
+            long lastLogIdx = lastLogIndexLocked();
+            probes = new ArrayList<>(config.peerIds().size());
+            for (String peerId : config.peerIds()) {
+                long peerNext = nextIndex.getOrDefault(peerId, lastLogIdx + 1);
+                long prevLogIndex = Math.max(0L, peerNext - 1);
+                long prevLogTerm = readTermAtLocked(prevLogIndex);
+                AppendEntriesRequest heartbeat = new AppendEntriesRequest(
+                        readTerm, config.nodeId(), prevLogIndex, prevLogTerm, List.of(), commitIndex);
+                probes.add(new HeartbeatProbe(peerId, heartbeat));
+            }
+
+            if (commitIndex < leaderNoOpIndex && started && scheduler != null && !scheduler.isShutdown()) {
+                immediateExecutor = scheduler;
+            }
+        } finally {
+            lock.unlock();
+        }
+
+        if (immediateExecutor != null) {
+            triggerImmediateReplication(immediateExecutor);
+        }
+
+        CompletableFuture<Long> future = new CompletableFuture<>();
+        AtomicInteger acks = new AtomicInteger(1); // leader itself
+        AtomicInteger failures = new AtomicInteger(0);
+        int maxFailuresAllowed = config.clusterSize() - config.quorumSize();
+
+        for (HeartbeatProbe probe : probes) {
+            transport.sendAppendEntries(probe.peerId(), probe.request()).whenComplete((response, error) -> {
+                if (error != null || response == null) {
+                    if (failures.incrementAndGet() > maxFailuresAllowed) {
+                        future.completeExceptionally(
+                                new IOException("Lost quorum while confirming ReadIndex", error));
+                    }
+                    return;
+                }
+
+                lock.lock();
+                try {
+                    if (closed) {
+                        future.completeExceptionally(
+                                new IllegalStateException("RaftNode is closed: " + config.nodeId()));
+                        return;
+                    }
+                    if (response.term() > currentTerm) {
+                        stepDownToFollowerLocked(response.term(), Optional.empty());
+                        future.completeExceptionally(new NotLeaderException(leaderId));
+                        return;
+                    }
+                    if (role != RaftRole.LEADER || currentTerm != readTerm) {
+                        future.completeExceptionally(new NotLeaderException(leaderId));
+                        return;
+                    }
+                    if (acks.incrementAndGet() == config.quorumSize()) {
+                        if (lastApplied >= readIdx) {
+                            future.complete(readIdx);
+                        } else {
+                            pendingReadIndexes.computeIfAbsent(readIdx, k -> new ArrayList<>()).add(future);
+                        }
+                    }
+                } finally {
+                    lock.unlock();
+                }
+            });
+        }
+        return future;
+    }
+
+    /**
+     * Performs a linearizable single-entry read backed by Raft §8 {@link #readIndex()}.
+     */
+    public CompletableFuture<Optional<LogEntry>> readCommittedLinearizable(long index) {
+        return readIndex().thenCompose(confirmedReadIndex -> {
+            lock.lock();
+            try {
+                ensureOpen();
+                if (index < 1 || index > confirmedReadIndex) {
+                    return CompletableFuture.completedFuture(Optional.empty());
+                }
+                return CompletableFuture.completedFuture(wal.read(index));
+            } catch (IOException | RuntimeException e) {
+                return CompletableFuture.failedFuture(e);
+            } finally {
+                lock.unlock();
+            }
+        });
+    }
+
+    /**
+     * Performs a linearizable range read within {@code [fromIndex, min(toIndexInclusive, readIndex)]}
+     * backed by Raft §8 {@link #readIndex()}.
+     */
+    public CompletableFuture<List<LogEntry>> readCommittedRangeLinearizable(
+            long fromIndex, long toIndexInclusive) {
+        if (fromIndex < 1) {
+            throw new IllegalArgumentException("fromIndex must be >= 1, got: " + fromIndex);
+        }
+        return readIndex().thenCompose(confirmedReadIndex -> {
+            lock.lock();
+            try {
+                ensureOpen();
+                if (toIndexInclusive < fromIndex || confirmedReadIndex == 0 || fromIndex > confirmedReadIndex) {
+                    return CompletableFuture.completedFuture(List.of());
+                }
+                return CompletableFuture.completedFuture(
+                        wal.readRange(fromIndex, Math.min(toIndexInclusive, confirmedReadIndex)));
+            } catch (IOException | RuntimeException e) {
+                return CompletableFuture.failedFuture(e);
+            } finally {
+                lock.unlock();
+            }
+        });
+    }
+
     public String nodeId() {
         return config.nodeId();
     }
@@ -738,6 +895,7 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
             applierThread = null;
             applyAvailable.signalAll();
             failPendingProposalsLocked();
+            failPendingReadIndexesLocked(new IllegalStateException("RaftNode is closed: " + config.nodeId()));
         } finally {
             lock.unlock();
         }
@@ -983,6 +1141,7 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
         // commit immediately without waiting for a new client write.
         long noOpIndex = lastLogIndexLocked() + 1;
         appendUnchecked(new LogEntry(currentTerm, noOpIndex, new byte[0]));
+        leaderNoOpIndex = noOpIndex;
 
         for (String peerId : config.peerIds()) {
             nextIndex.put(peerId, noOpIndex);
@@ -1000,8 +1159,10 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
         votedFor = Optional.empty();
         role = RaftRole.FOLLOWER;
         leaderId = newLeaderId;
+        leaderNoOpIndex = 0L;
         inFlightReplicationPeers.clear();
         failPendingProposalsLocked();
+        failPendingReadIndexesLocked(new NotLeaderException(leaderId));
         persistStateLocked();
         resetElectionDeadlineLocked();
     }
@@ -1101,6 +1262,7 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
                         if (entry.index() > lastApplied) {
                             lastApplied = entry.index();
                         }
+                        completePendingReadIndexesLocked();
                         if (closed) {
                             return;
                         }
@@ -1136,6 +1298,36 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
             future.completeExceptionally(cause);
         }
         pendingProposals.clear();
+    }
+
+    private void completePendingReadIndexesLocked() {
+        if (pendingReadIndexes.isEmpty()) {
+            return;
+        }
+        Iterator<Map.Entry<Long, List<CompletableFuture<Long>>>> it = pendingReadIndexes.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<Long, List<CompletableFuture<Long>>> entry = it.next();
+            if (entry.getKey() <= lastApplied) {
+                for (CompletableFuture<Long> future : entry.getValue()) {
+                    future.complete(entry.getKey());
+                }
+                it.remove();
+            } else {
+                break;
+            }
+        }
+    }
+
+    private void failPendingReadIndexesLocked(Throwable cause) {
+        if (pendingReadIndexes.isEmpty()) {
+            return;
+        }
+        for (List<CompletableFuture<Long>> futures : pendingReadIndexes.values()) {
+            for (CompletableFuture<Long> future : futures) {
+                future.completeExceptionally(cause);
+            }
+        }
+        pendingReadIndexes.clear();
     }
 
     private boolean isCandidateLogUpToDateLocked(long candidateLastTerm, long candidateLastIndex) {

@@ -40,19 +40,63 @@ public final class LogBroker implements AutoCloseable {
     }
 
     /**
-     * Reads the committed entry at {@code offset}, or {@link Optional#empty()} if not yet committed.
+     * Reads the committed entry at {@code offset} from this node's local high watermark, or
+     * {@link Optional#empty()} if not yet committed locally.
+     *
+     * <p>For linearizable reads that prevent partitioned stale leaders from serving stale data,
+     * use {@link #readLinearizable(long)}.
      */
     public Optional<LogEntry> read(long offset) throws IOException {
+        return readLocal(offset);
+    }
+
+    /**
+     * Explicit alias for local high-watermark reads without a leader quorum round-trip.
+     */
+    public Optional<LogEntry> readLocal(long offset) throws IOException {
         ensureOpen();
         return raftNode.readCommitted(offset);
     }
 
     /**
-     * Reads committed entries in {@code [fromOffset, min(toOffsetInclusive, highWatermark())] }.
+     * Performs a linearizable read at {@code offset} via Raft §8 {@code ReadIndex}, confirming
+     * active leadership with a quorum heartbeat round before reading.
+     *
+     * <p>Fails with {@link NotLeaderException} on followers or stepped-down leaders, and with
+     * {@link IOException} if a partitioned leader cannot reach a quorum.
+     */
+    public CompletableFuture<Optional<LogEntry>> readLinearizable(long offset) {
+        if (closed) {
+            return CompletableFuture.failedFuture(new IllegalStateException("LogBroker is closed"));
+        }
+        return raftNode.readCommittedLinearizable(offset);
+    }
+
+    /**
+     * Reads committed entries in {@code [fromOffset, min(toOffsetInclusive, highWatermark())] }
+     * from this node's local high watermark.
      */
     public List<LogEntry> readRange(long fromOffset, long toOffsetInclusive) throws IOException {
+        return readRangeLocal(fromOffset, toOffsetInclusive);
+    }
+
+    /**
+     * Explicit alias for local high-watermark range reads without a leader quorum round-trip.
+     */
+    public List<LogEntry> readRangeLocal(long fromOffset, long toOffsetInclusive) throws IOException {
         ensureOpen();
         return raftNode.readCommittedRange(fromOffset, toOffsetInclusive);
+    }
+
+    /**
+     * Performs a linearizable range read via Raft §8 {@code ReadIndex}, confirming active
+     * leadership with a quorum heartbeat round before reading.
+     */
+    public CompletableFuture<List<LogEntry>> readRangeLinearizable(long fromOffset, long toOffsetInclusive) {
+        if (closed) {
+            return CompletableFuture.failedFuture(new IllegalStateException("LogBroker is closed"));
+        }
+        return raftNode.readCommittedRangeLinearizable(fromOffset, toOffsetInclusive);
     }
 
     /**
