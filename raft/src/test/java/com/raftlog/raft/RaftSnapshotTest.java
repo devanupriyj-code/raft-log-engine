@@ -49,34 +49,34 @@ class RaftSnapshotTest {
             n1.startElection();
             assertThat(n1.role()).isEqualTo(RaftRole.LEADER);
 
-            // Commit 6 entries on {n1, n2} across multiple WAL segments
+            // Commit 6 entries on {n1, n2} across multiple WAL segments (index 1 is term-1 leader no-op)
             for (int i = 1; i <= 6; i++) {
                 CompletableFuture<Long> f = n1.propose(bytes("k" + i + "=v" + i));
                 n1.sendHeartbeats();
                 n1.sendHeartbeats();
-                assertThat(f.get()).isEqualTo(i);
+                assertThat(f.get()).isEqualTo(i + 1L);
             }
 
-            // Leader takes a snapshot at index 6 and compacts its WAL prefix
+            // Leader takes a snapshot at index 7 (no-op + 6 client entries) and compacts its WAL prefix
             Snapshot snapshot = n1.takeSnapshot();
-            assertThat(snapshot.lastIncludedIndex()).isEqualTo(6L);
+            assertThat(snapshot.lastIncludedIndex()).isEqualTo(7L);
             assertThat(snapshot.lastIncludedTerm()).isEqualTo(1L);
 
-            // Commit one more post-snapshot entry (index 7) on {n1, n2}
+            // Commit one more post-snapshot entry (index 8) on {n1, n2}
             CompletableFuture<Long> f7 = n1.propose(bytes("k7=v7"));
             n1.sendHeartbeats();
             n1.sendHeartbeats();
-            assertThat(f7.get()).isEqualTo(7L);
+            assertThat(f7.get()).isEqualTo(8L);
 
-            // Reconnect n3: leader must send InstallSnapshot(lastIncludedIndex=6), then AppendEntries(7)
+            // Reconnect n3: leader must send InstallSnapshot(lastIncludedIndex=7), then AppendEntries(8)
             net.heal("n3");
             for (int round = 0; round < 5; round++) {
                 n1.sendHeartbeats();
             }
 
-            assertThat(n2.commitIndex()).isEqualTo(7L);
-            assertThat(n3.commitIndex()).isEqualTo(7L);
-            assertThat(n3.lastApplied()).isEqualTo(7L);
+            assertThat(n2.commitIndex()).isEqualTo(8L);
+            assertThat(n3.commitIndex()).isEqualTo(8L);
+            assertThat(n3.lastApplied()).isEqualTo(8L);
             assertThat(sm3.snapshotMap()).isEqualTo(sm1.snapshotMap());
             assertThat(sm2.snapshotMap()).isEqualTo(sm1.snapshotMap());
             assertThat(sm3.snapshotMap()).containsEntry("k1", "v1").containsEntry("k7", "v7");
@@ -95,15 +95,15 @@ class RaftSnapshotTest {
              RaftNode n2 = createNode("n2", nodes, net, sm2);
              RaftNode n3 = createNode("n3", nodes, net, sm3)) {
 
-            n1.startElection(); // term 1
+            n1.startElection(); // term 1 (appends no-op at index 1)
             CompletableFuture<Long> f1 = n1.propose(bytes("a=1"));
             CompletableFuture<Long> f2 = n1.propose(bytes("b=2"));
             n1.sendHeartbeats();
             n1.sendHeartbeats();
-            assertThat(f1.get()).isEqualTo(1L);
-            assertThat(f2.get()).isEqualTo(2L);
-            assertThat(n2.commitIndex()).isEqualTo(2L);
-            assertThat(n3.commitIndex()).isEqualTo(2L);
+            assertThat(f1.get()).isEqualTo(2L);
+            assertThat(f2.get()).isEqualTo(3L);
+            assertThat(n2.commitIndex()).isEqualTo(3L);
+            assertThat(n3.commitIndex()).isEqualTo(3L);
 
             // Stale term (0 < 1) must be rejected
             InstallSnapshotResponse staleTerm = n2.handleInstallSnapshot(
@@ -171,11 +171,11 @@ class RaftSnapshotTest {
                 CompletableFuture<Long> f = n1.propose(bytes("k" + i + "=v" + i));
                 n1.sendHeartbeats();
                 n1.sendHeartbeats();
-                assertThat(f.get()).isEqualTo(i);
+                assertThat(f.get()).isEqualTo(i + 1L);
             }
 
             Snapshot snap = n1.takeSnapshot();
-            assertThat(snap.lastIncludedIndex()).isEqualTo(5L);
+            assertThat(snap.lastIncludedIndex()).isEqualTo(6L);
             // Calling takeSnapshot() idempotently and catching up n3 must not re-read disk
             assertThat(n1.takeSnapshot()).isEqualTo(snap);
 
@@ -184,8 +184,8 @@ class RaftSnapshotTest {
                 n1.sendHeartbeats();
             }
 
-            assertThat(n2.commitIndex()).isEqualTo(5L);
-            assertThat(n3.commitIndex()).isEqualTo(5L);
+            assertThat(n2.commitIndex()).isEqualTo(6L);
+            assertThat(n3.commitIndex()).isEqualTo(6L);
             assertThat(sm3.snapshotMap()).isEqualTo(sm1.snapshotMap());
             assertThat(leaderDiskLoads.get()).isEqualTo(1);
         }

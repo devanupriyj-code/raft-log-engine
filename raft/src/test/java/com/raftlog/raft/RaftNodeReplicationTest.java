@@ -459,8 +459,8 @@ class RaftNodeReplicationTest {
             for (CompletableFuture<Long> f : proposals) {
                 f.get();
             }
-            assertThat(n1.commitIndex()).isEqualTo(7L);
-            assertThat(n2.commitIndex()).isEqualTo(7L);
+            assertThat(n1.commitIndex()).isEqualTo(8L);
+            assertThat(n2.commitIndex()).isEqualTo(8L);
 
             // Heal n3 and verify chunked catch-up respects both count and byte caps
             net.heal("n3");
@@ -468,7 +468,7 @@ class RaftNodeReplicationTest {
                 n1.sendHeartbeats();
             }
 
-            assertThat(n3.commitIndex()).isEqualTo(7L);
+            assertThat(n3.commitIndex()).isEqualTo(8L);
             assertThat(appliedN3).isEqualTo(appliedN1);
             assertThat(sentToN3).hasSizeGreaterThanOrEqualTo(5);
 
@@ -530,16 +530,18 @@ class RaftNodeReplicationTest {
             CompletableFuture<Long> proposal = n1.propose(bytes("immediate-replication"));
             long committedIndex = proposal.get(1, TimeUnit.SECONDS);
 
-            assertThat(committedIndex).isEqualTo(1L);
-            assertThat(n1.commitIndex()).isEqualTo(1L);
-            assertThat(n2.lastLogIndex()).isEqualTo(1L);
-            assertThat(n3.lastLogIndex()).isEqualTo(1L);
+            assertThat(committedIndex).isEqualTo(2L);
+            assertThat(n1.commitIndex()).isEqualTo(2L);
+            assertThat(n2.lastLogIndex()).isEqualTo(2L);
+            assertThat(n3.lastLogIndex()).isEqualTo(2L);
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
-            while (n1.lastApplied() < 1L && System.nanoTime() < deadline) {
+            while (n1.lastApplied() < 2L && System.nanoTime() < deadline) {
                 Thread.sleep(5);
             }
-            assertThat(n1.lastApplied()).isEqualTo(1L);
-            assertThat(appliedN1).containsExactly(new LogEntry(1L, 1L, bytes("immediate-replication")));
+            assertThat(n1.lastApplied()).isEqualTo(2L);
+            assertThat(appliedN1).containsExactly(
+                    new LogEntry(1L, 1L, new byte[0]),
+                    new LogEntry(1L, 2L, bytes("immediate-replication")));
         }
     }
 
@@ -680,9 +682,58 @@ class RaftNodeReplicationTest {
             leader.sendHeartbeats();
 
             assertThat(rpcsToFollower).hasSize(3);
-            assertThat(follower.lastLogIndex()).isEqualTo(30L);
-            assertThat(follower.lastLogTerm()).isEqualTo(5L);
-            assertThat(peer3.lastLogIndex()).isEqualTo(30L);
+            assertThat(follower.lastLogIndex()).isEqualTo(31L);
+            assertThat(follower.lastLogTerm()).isEqualTo(6L);
+            assertThat(peer3.lastLogIndex()).isEqualTo(31L);
+        }
+    }
+
+    @Test
+    void newlyElectedLeaderCommitsPriorTermEntriesViaZeroByteNoOpWithoutClientWrite() throws IOException {
+        // Verify BOTH Raft §5.4.2 safety and commit liveness:
+        // n1 starts with uncommitted term-1 entry at index 1 and elects in term 2 (appending 0-byte no-op at index 2).
+        // With maxAppendEntriesCount=1, RPC #1 replicates ONLY index 1 (term 1) -> commitIndex must stay 0!
+        // RPC #2 replicates index 2 (term 2 no-op) -> BOTH index 1 and index 2 commit without any client propose()!
+        InMemoryNetwork net = new InMemoryNetwork();
+        List<String> nodes = List.of("n1", "n2", "n3");
+
+        WriteAheadLog wal1 = SegmentedWal.open(tempDir.resolve("noop-n1-wal"));
+        wal1.append(new LogEntry(1L, 1L, bytes("prior-term-entry")));
+        RaftStateStore state1 = FileRaftStateStore.open(tempDir.resolve("noop-n1-state.bin"));
+        state1.save(new RaftState(1L, java.util.Optional.empty()));
+
+        RaftConfig singleEntryBatchCfg = new RaftConfig(
+                "n1", List.of("n2", "n3"),
+                Duration.ofMillis(150), Duration.ofMillis(300), Duration.ofMillis(50),
+                1, 1024);
+
+        try (RaftNode n1 = new RaftNode(singleEntryBatchCfg, wal1, state1, net.transportFor("n1"), entry -> {});
+             RaftNode n2 = createNode("n2", nodes, net, new ArrayList<>());
+             RaftNode n3 = createNode("n3", nodes, net, new ArrayList<>())) {
+
+            net.register("n1", n1);
+            net.isolate("n3");
+
+            n1.startElection(); // elects in term 2, appends 0-byte no-op at index 2
+            assertThat(n1.role()).isEqualTo(RaftRole.LEADER);
+            assertThat(n1.currentTerm()).isEqualTo(2L);
+            assertThat(n1.lastLogIndex()).isEqualTo(2L);
+
+            // Round 1: n2 starts at nextIndex=2 (prevLogIndex=1 missing on n2 -> backtracks to 1)
+            n1.sendHeartbeats();
+            assertThat(n1.commitIndex()).isZero();
+
+            // Round 2: ships ONLY index 1 (term 1) because maxAppendEntriesCount=1 -> §5.4.2 forbids committing term-1 entry!
+            n1.sendHeartbeats();
+            assertThat(n2.lastLogIndex()).isEqualTo(1L);
+            assertThat(n1.commitIndex()).isZero();
+
+            // Round 3: ships index 2 (term-2 0-byte no-op) -> commits BOTH index 1 and index 2 with zero client writes!
+            n1.sendHeartbeats();
+            assertThat(n1.commitIndex()).isEqualTo(2L);
+            assertThat(n1.readCommitted(1L)).contains(new LogEntry(1L, 1L, bytes("prior-term-entry")));
+            assertThat(n1.readCommitted(2L)).contains(new LogEntry(2L, 2L, new byte[0]));
+            assertThat(n3.currentTerm()).isZero();
         }
     }
 
