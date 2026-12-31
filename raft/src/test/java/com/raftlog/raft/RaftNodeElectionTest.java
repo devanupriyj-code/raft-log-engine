@@ -261,17 +261,20 @@ class RaftNodeElectionTest {
             assertThat(solo.role()).isEqualTo(RaftRole.LEADER);
             assertThat(solo.currentTerm()).isEqualTo(1L);
             assertThat(solo.leaderId()).contains("solo");
+            // Leader no-op entry at index 1 commits immediately on a single-node cluster
+            assertThat(solo.commitIndex()).isEqualTo(1L);
+            assertThat(solo.readCommitted(1L)).map(LogEntry::payloadLength).contains(0);
 
             CompletableFuture<Long> f1 = solo.propose("one".getBytes(StandardCharsets.UTF_8));
             CompletableFuture<Long> f2 = solo.propose("two".getBytes(StandardCharsets.UTF_8));
             assertThat(f1.isDone()).isTrue();
             assertThat(f2.isDone()).isTrue();
-            assertThat(f1.get()).isEqualTo(1L);
-            assertThat(f2.get()).isEqualTo(2L);
-            assertThat(solo.commitIndex()).isEqualTo(2L);
-            assertThat(solo.lastApplied()).isEqualTo(2L);
-            assertThat(applied).hasSize(2);
-            assertThat(solo.readCommitted(2L)).map(LogEntry::payload)
+            assertThat(f1.get()).isEqualTo(2L);
+            assertThat(f2.get()).isEqualTo(3L);
+            assertThat(solo.commitIndex()).isEqualTo(3L);
+            assertThat(solo.lastApplied()).isEqualTo(3L);
+            assertThat(applied).hasSize(3);
+            assertThat(solo.readCommitted(3L)).map(LogEntry::payload)
                     .contains("two".getBytes(StandardCharsets.UTF_8));
         }
     }

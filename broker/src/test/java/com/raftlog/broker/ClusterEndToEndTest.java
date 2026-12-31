@@ -111,19 +111,19 @@ class ClusterEndToEndTest {
             nodes.values().forEach(RaftNode::start);
             String firstLeader = awaitLeader(nodes, null, Duration.ofSeconds(5));
 
-            // 4. Append records through the leader broker over real gRPC
+            // 4. Append records through the leader broker over real gRPC (index 1 is leader no-op)
             LogBroker leaderBroker = brokers.get(firstLeader);
             long off1 = leaderBroker.append(bytes("grpc-msg-1")).get(5, TimeUnit.SECONDS);
             long off2 = leaderBroker.append(bytes("grpc-msg-2")).get(5, TimeUnit.SECONDS);
-            assertThat(off1).isEqualTo(1L);
-            assertThat(off2).isEqualTo(2L);
+            assertThat(off1).isGreaterThanOrEqualTo(2L);
+            assertThat(off2).isEqualTo(off1 + 1L);
 
-            // Wait for all 3 nodes to apply both committed entries
-            awaitCondition(() -> nodeIds.stream().allMatch(id -> applied.get(id).size() >= 2),
+            // Wait for all 3 nodes to apply up through off2
+            awaitCondition(() -> nodeIds.stream().allMatch(id -> nodes.get(id).lastApplied() >= off2),
                     Duration.ofSeconds(5));
 
             for (String id : nodeIds) {
-                assertThat(brokers.get(id).readRange(1L, 2L))
+                assertThat(brokers.get(id).readRange(off1, off2))
                         .extracting(LogEntry::payload)
                         .containsExactly(bytes("grpc-msg-1"), bytes("grpc-msg-2"));
             }
@@ -138,18 +138,15 @@ class ClusterEndToEndTest {
 
             long off3 = brokers.get(secondLeader).append(bytes("after-crash-msg-3"))
                     .get(5, TimeUnit.SECONDS);
-            assertThat(off3).isEqualTo(3L);
+            assertThat(off3).isGreaterThan(off2);
 
-            awaitCondition(() -> nodes.keySet().stream().allMatch(id -> applied.get(id).size() >= 3),
+            awaitCondition(() -> nodes.keySet().stream().allMatch(id -> nodes.get(id).lastApplied() >= off3),
                     Duration.ofSeconds(5));
 
             for (String survivingId : nodes.keySet()) {
-                assertThat(brokers.get(survivingId).readRange(1L, 3L))
-                        .extracting(LogEntry::payload)
-                        .containsExactly(
-                                bytes("grpc-msg-1"),
-                                bytes("grpc-msg-2"),
-                                bytes("after-crash-msg-3"));
+                assertThat(brokers.get(survivingId).read(off1)).map(LogEntry::payload).contains(bytes("grpc-msg-1"));
+                assertThat(brokers.get(survivingId).read(off2)).map(LogEntry::payload).contains(bytes("grpc-msg-2"));
+                assertThat(brokers.get(survivingId).read(off3)).map(LogEntry::payload).contains(bytes("after-crash-msg-3"));
             }
         } finally {
             for (LogBroker broker : brokers.values()) {
@@ -169,6 +166,8 @@ class ClusterEndToEndTest {
         List<String> nodeIds = List.of("n1", "n2", "n3");
         Path clusterRoot = tempDir.resolve("full-restart");
         long termBeforeRestart;
+        long idx1;
+        long idx2;
 
         // Boot #1: elect leader, commit 2 entries across all 3 nodes, then shut down every node
         Map<String, GrpcRaftServer> servers1 = new HashMap<>();
@@ -178,12 +177,12 @@ class ClusterEndToEndTest {
         try {
             bootCluster(nodeIds, clusterRoot, servers1, nodes1, brokers1, applied1);
             String leader1 = awaitLeader(nodes1, null, Duration.ofSeconds(5));
-            long idx1 = brokers1.get(leader1).append(bytes("persist-1")).get(5, TimeUnit.SECONDS);
-            long idx2 = brokers1.get(leader1).append(bytes("persist-2")).get(5, TimeUnit.SECONDS);
-            assertThat(idx1).isEqualTo(1L);
-            assertThat(idx2).isEqualTo(2L);
+            idx1 = brokers1.get(leader1).append(bytes("persist-1")).get(5, TimeUnit.SECONDS);
+            idx2 = brokers1.get(leader1).append(bytes("persist-2")).get(5, TimeUnit.SECONDS);
+            assertThat(idx1).isGreaterThanOrEqualTo(2L);
+            assertThat(idx2).isEqualTo(idx1 + 1L);
 
-            awaitCondition(() -> nodeIds.stream().allMatch(id -> applied1.get(id).size() >= 2),
+            awaitCondition(() -> nodeIds.stream().allMatch(id -> nodes1.get(id).lastApplied() >= idx2),
                     Duration.ofSeconds(5));
             termBeforeRestart = nodes1.get(leader1).currentTerm();
         } finally {
@@ -200,24 +199,31 @@ class ClusterEndToEndTest {
 
             for (String id : nodeIds) {
                 assertThat(nodes2.get(id).currentTerm()).isGreaterThanOrEqualTo(termBeforeRestart);
-                assertThat(nodes2.get(id).lastLogIndex()).isEqualTo(2L);
+                assertThat(nodes2.get(id).lastLogIndex()).isGreaterThanOrEqualTo(idx2);
             }
 
+            // Raft §5.4.2 no-op commit liveness: after restart & election, prior committed history
+            // must become readable immediately WITHOUT submitting any new client write!
             String leader2 = awaitLeader(nodes2, null, Duration.ofSeconds(5));
+            awaitCondition(() -> nodeIds.stream().allMatch(id -> brokers2.get(id).highWatermark() >= idx2),
+                    Duration.ofSeconds(5));
+            for (String id : nodeIds) {
+                assertThat(brokers2.get(id).read(idx1)).map(LogEntry::payload).contains(bytes("persist-1"));
+                assertThat(brokers2.get(id).read(idx2)).map(LogEntry::payload).contains(bytes("persist-2"));
+            }
+
             long idx3 = brokers2.get(leader2).append(bytes("persist-3-after-restart"))
                     .get(5, TimeUnit.SECONDS);
-            assertThat(idx3).isEqualTo(3L);
+            assertThat(idx3).isGreaterThan(idx2);
 
-            awaitCondition(() -> nodeIds.stream().allMatch(id -> applied2.get(id).size() >= 3),
+            awaitCondition(() -> nodeIds.stream().allMatch(id -> nodes2.get(id).lastApplied() >= idx3),
                     Duration.ofSeconds(5));
 
             for (String id : nodeIds) {
-                assertThat(brokers2.get(id).readRange(1L, 3L))
-                        .extracting(LogEntry::payload)
-                        .containsExactly(
-                                bytes("persist-1"),
-                                bytes("persist-2"),
-                                bytes("persist-3-after-restart"));
+                assertThat(brokers2.get(id).read(idx1)).map(LogEntry::payload).contains(bytes("persist-1"));
+                assertThat(brokers2.get(id).read(idx2)).map(LogEntry::payload).contains(bytes("persist-2"));
+                assertThat(brokers2.get(id).read(idx3)).map(LogEntry::payload)
+                        .contains(bytes("persist-3-after-restart"));
             }
         } finally {
             closeCluster(servers2, nodes2, brokers2);

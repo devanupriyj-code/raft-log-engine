@@ -299,14 +299,16 @@ class RaftHttpServerTest {
             assertThat(status.statusCode()).isEqualTo(200);
             assertThat(status.body()).contains("\"nodeId\":\"" + leaderId + "\"");
 
-            // POST /append on leader commits and returns offset 1
+            // POST /append on leader commits and returns committed offset (>= 2 after leader no-op)
             HttpResponse<String> appendResp = client.send(
                     HttpRequest.newBuilder(URI.create(leaderBase + "/append"))
                             .POST(HttpRequest.BodyPublishers.ofString("hello-http-raft"))
                             .build(),
                     HttpResponse.BodyHandlers.ofString());
             assertThat(appendResp.statusCode()).isEqualTo(200);
-            assertThat(appendResp.body()).isEqualTo("{\"offset\":1}");
+            assertThat(appendResp.body()).matches("\\{\"offset\":\\d+\\}");
+            String committedOffset = appendResp.body().replaceAll("\\D+", "");
+            assertThat(Long.parseLong(committedOffset)).isGreaterThanOrEqualTo(2L);
 
             // POST /append on follower returns 503 with X-Raft-Leader hint
             HttpResponse<String> followerAppend = client.send(
@@ -317,13 +319,13 @@ class RaftHttpServerTest {
             assertThat(followerAppend.statusCode()).isEqualTo(503);
             assertThat(followerAppend.headers().firstValue("X-Raft-Leader")).contains(leaderId);
 
-            // GET /read/1 returns exact bytes + headers
+            // GET /read/<offset> returns exact bytes + headers
             HttpResponse<byte[]> readOk = client.send(
-                    HttpRequest.newBuilder(URI.create(leaderBase + "/read/1")).GET().build(),
+                    HttpRequest.newBuilder(URI.create(leaderBase + "/read/" + committedOffset)).GET().build(),
                     HttpResponse.BodyHandlers.ofByteArray());
             assertThat(readOk.statusCode()).isEqualTo(200);
             assertThat(new String(readOk.body(), StandardCharsets.UTF_8)).isEqualTo("hello-http-raft");
-            assertThat(readOk.headers().firstValue("X-Raft-Index")).contains("1");
+            assertThat(readOk.headers().firstValue("X-Raft-Index")).contains(committedOffset);
 
             // Missing offset -> 404; invalid offset -> 400
             HttpResponse<String> notFound = client.send(

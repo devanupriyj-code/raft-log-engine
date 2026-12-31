@@ -152,9 +152,11 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
      * persists state, and sends {@code RequestVote} RPCs to all peers.
      */
     public void startElection() {
-        final RequestVoteRequest voteRequest;
-        final long electionTerm;
-        final List<String> peers;
+        RequestVoteRequest voteRequest = null;
+        long electionTerm = 0L;
+        List<String> peers = null;
+        boolean applySynchronously = false;
+        boolean becameSingleNodeLeader = false;
 
         lock.lock();
         try {
@@ -168,28 +170,37 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
             resetElectionDeadlineLocked();
 
             if (config.quorumSize() == 1) {
-                becomeLeaderLocked();
-                return;
+                applySynchronously = becomeLeaderLocked();
+                becameSingleNodeLeader = true;
+            } else {
+                electionTerm = currentTerm;
+                voteRequest = new RequestVoteRequest(
+                        electionTerm,
+                        config.nodeId(),
+                        lastLogIndexLocked(),
+                        lastLogTermLocked());
+                peers = config.peerIds();
             }
-
-            electionTerm = currentTerm;
-            voteRequest = new RequestVoteRequest(
-                    electionTerm,
-                    config.nodeId(),
-                    lastLogIndexLocked(),
-                    lastLogTermLocked());
-            peers = config.peerIds();
         } finally {
             lock.unlock();
         }
 
+        if (becameSingleNodeLeader) {
+            if (applySynchronously) {
+                drainCommittedToStateMachine();
+            }
+            return;
+        }
+
+        final long finalElectionTerm = electionTerm;
+        final RequestVoteRequest finalVoteRequest = voteRequest;
         AtomicInteger votesGranted = new AtomicInteger(1); // self-vote
         for (String peerId : peers) {
-            transport.sendRequestVote(peerId, voteRequest).whenComplete((response, error) -> {
+            transport.sendRequestVote(peerId, finalVoteRequest).whenComplete((response, error) -> {
                 if (error != null || response == null) {
                     return;
                 }
-                handleRequestVoteResponse(electionTerm, response, votesGranted);
+                handleRequestVoteResponse(finalElectionTerm, response, votesGranted);
             });
         }
     }
@@ -788,6 +799,8 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
 
     private void handleRequestVoteResponse(
             long electionTerm, RequestVoteResponse response, AtomicInteger votesGranted) {
+        ScheduledExecutorService immediateExecutor = null;
+        boolean applySynchronously = false;
         lock.lock();
         try {
             if (closed) {
@@ -801,10 +814,20 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
                 return;
             }
             if (response.voteGranted() && votesGranted.incrementAndGet() >= config.quorumSize()) {
-                becomeLeaderLocked();
+                applySynchronously = becomeLeaderLocked();
+                if (started && scheduler != null && !scheduler.isShutdown()) {
+                    immediateExecutor = scheduler;
+                }
             }
         } finally {
             lock.unlock();
+        }
+
+        if (applySynchronously) {
+            drainCommittedToStateMachine();
+        }
+        if (immediateExecutor != null) {
+            triggerImmediateReplication(immediateExecutor);
         }
     }
 
@@ -948,18 +971,28 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
         }
     }
 
-    private void becomeLeaderLocked() {
+    private boolean becomeLeaderLocked() {
         role = RaftRole.LEADER;
         leaderId = Optional.of(config.nodeId());
         nextHeartbeatNanos = System.nanoTime();
         nextIndex.clear();
         matchIndex.clear();
         inFlightReplicationPeers.clear();
-        long initialNext = lastLogIndexLocked() + 1;
+
+        // Raft §5.4.2: append a 0-byte no-op entry in the newly elected term so prior-term entries
+        // commit immediately without waiting for a new client write.
+        long noOpIndex = lastLogIndexLocked() + 1;
+        appendUnchecked(new LogEntry(currentTerm, noOpIndex, new byte[0]));
+
         for (String peerId : config.peerIds()) {
-            nextIndex.put(peerId, initialNext);
+            nextIndex.put(peerId, noOpIndex);
             matchIndex.put(peerId, 0L);
         }
+
+        if (config.quorumSize() == 1) {
+            return advanceCommitIndexLocked();
+        }
+        return false;
     }
 
     private void stepDownToFollowerLocked(long newTerm, Optional<String> newLeaderId) {
@@ -1222,6 +1255,14 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
         } catch (IOException e) {
             throw new UncheckedIOException(
                     "Failed to read WAL range [" + fromIndex + ", " + toIndexInclusive + "]", e);
+        }
+    }
+
+    private void appendUnchecked(LogEntry entry) {
+        try {
+            wal.append(entry);
+        } catch (IOException e) {
+            throw new UncheckedIOException("Failed to append WAL entry at index " + entry.index(), e);
         }
     }
 
