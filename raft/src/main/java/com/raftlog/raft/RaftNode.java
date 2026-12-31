@@ -22,6 +22,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -41,6 +42,8 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
     private final RaftTransport transport;
     private final StateMachine stateMachine;
     private final ReentrantLock lock = new ReentrantLock();
+    private final Condition applyAvailable = lock.newCondition();
+    private final ReentrantLock stateMachineLock = new ReentrantLock();
 
     // Persistent Raft hard-state (mirrors stateStore)
     private long currentTerm;
@@ -66,6 +69,7 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
     private final TreeMap<Long, CompletableFuture<Long>> pendingProposals = new TreeMap<>();
 
     private ScheduledExecutorService scheduler;
+    private Thread applierThread;
     private boolean started;
     private boolean closed;
 
@@ -125,6 +129,12 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
             }
             started = true;
             resetElectionDeadlineLocked();
+            applierThread = new Thread(this::applierLoop, "raft-applier-" + config.nodeId());
+            applierThread.setDaemon(true);
+            applierThread.start();
+            if (lastApplied < commitIndex) {
+                applyAvailable.signal();
+            }
             long tickMillis = Math.max(5L, Math.min(20L, config.heartbeatInterval().toMillis() / 2));
             scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
                 Thread t = new Thread(r, "raft-timer-" + config.nodeId());
@@ -289,43 +299,48 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
      * {@link SnapshotStore}, and compacts the WAL prefix up to {@code lastApplied}.
      */
     public Snapshot takeSnapshot() throws IOException {
-        lock.lock();
+        stateMachineLock.lock();
         try {
-            ensureOpen();
-            if (snapshotStore == null || !(stateMachine instanceof SnapshotStateMachine ssm)) {
-                throw new UnsupportedOperationException(
-                        "Snapshotting requires a SnapshotStore and SnapshotStateMachine");
-            }
-            if (lastApplied == 0) {
-                throw new IllegalStateException("Cannot take snapshot before any entry is applied");
-            }
-            if (lastApplied <= snapshotLastIndex) {
-                if (latestSnapshot != null) {
-                    return latestSnapshot;
+            lock.lock();
+            try {
+                ensureOpen();
+                if (snapshotStore == null || !(stateMachine instanceof SnapshotStateMachine ssm)) {
+                    throw new UnsupportedOperationException(
+                            "Snapshotting requires a SnapshotStore and SnapshotStateMachine");
                 }
-                return snapshotStore.load().orElseThrow(() ->
-                        new IllegalStateException("Snapshot metadata exists without persisted snapshot"));
+                if (lastApplied == 0) {
+                    throw new IllegalStateException("Cannot take snapshot before any entry is applied");
+                }
+                if (lastApplied <= snapshotLastIndex) {
+                    if (latestSnapshot != null) {
+                        return latestSnapshot;
+                    }
+                    return snapshotStore.load().orElseThrow(() ->
+                            new IllegalStateException("Snapshot metadata exists without persisted snapshot"));
+                }
+
+                long snapIndex = lastApplied;
+                long snapTerm = readTermAtLocked(snapIndex);
+                byte[] data = ssm.takeSnapshot();
+                Snapshot snapshot = new Snapshot(snapIndex, snapTerm, data);
+
+                // Persist snapshot durably BEFORE compacting the WAL prefix
+                snapshotStore.save(snapshot);
+                latestSnapshot = snapshot;
+                snapshotLastIndex = snapIndex;
+                snapshotLastTerm = snapTerm;
+
+                long walFirst = wal.firstIndex();
+                long walLast = wal.lastIndex();
+                if (walFirst > 0 && snapIndex >= walFirst && snapIndex <= walLast) {
+                    wal.truncatePrefix(snapIndex);
+                }
+                return snapshot;
+            } finally {
+                lock.unlock();
             }
-
-            long snapIndex = lastApplied;
-            long snapTerm = readTermAtLocked(snapIndex);
-            byte[] data = ssm.takeSnapshot();
-            Snapshot snapshot = new Snapshot(snapIndex, snapTerm, data);
-
-            // Persist snapshot durably BEFORE compacting the WAL prefix
-            snapshotStore.save(snapshot);
-            latestSnapshot = snapshot;
-            snapshotLastIndex = snapIndex;
-            snapshotLastTerm = snapTerm;
-
-            long walFirst = wal.firstIndex();
-            long walLast = wal.lastIndex();
-            if (walFirst > 0 && snapIndex >= walFirst && snapIndex <= walLast) {
-                wal.truncatePrefix(snapIndex);
-            }
-            return snapshot;
         } finally {
-            lock.unlock();
+            stateMachineLock.unlock();
         }
     }
 
@@ -341,6 +356,7 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
 
         CompletableFuture<Long> future;
         ScheduledExecutorService immediateExecutor = null;
+        boolean applySynchronously = false;
         lock.lock();
         try {
             if (closed) {
@@ -363,7 +379,7 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
             pendingProposals.put(nextLogIndex, future);
 
             if (config.quorumSize() == 1) {
-                advanceCommitIndexLocked();
+                applySynchronously = advanceCommitIndexLocked();
             } else if (started && scheduler != null && !scheduler.isShutdown()) {
                 immediateExecutor = scheduler;
             }
@@ -371,6 +387,9 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
             lock.unlock();
         }
 
+        if (applySynchronously) {
+            drainCommittedToStateMachine();
+        }
         if (immediateExecutor != null) {
             triggerImmediateReplication(immediateExecutor);
         }
@@ -491,15 +510,26 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
             long lastNewIndex = entries.isEmpty()
                     ? request.prevLogIndex()
                     : entries.getLast().index();
+            boolean applySynchronously = false;
             if (request.leaderCommit() > commitIndex) {
                 long newCommit = Math.min(request.leaderCommit(), Math.min(lastNewIndex, lastLogIndexLocked()));
                 if (newCommit > commitIndex) {
                     commitIndex = newCommit;
-                    applyCommittedEntriesLocked();
+                    applySynchronously = signalOrDeferApplyLocked();
                 }
             }
 
-            return new AppendEntriesResponse(currentTerm, true, lastNewIndex);
+            AppendEntriesResponse response = new AppendEntriesResponse(currentTerm, true, lastNewIndex);
+            if (!applySynchronously) {
+                return response;
+            }
+            lock.unlock();
+            try {
+                drainCommittedToStateMachine();
+            } finally {
+                lock.lock();
+            }
+            return response;
         } finally {
             lock.unlock();
         }
@@ -509,58 +539,63 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
     public InstallSnapshotResponse handleInstallSnapshot(InstallSnapshotRequest request) {
         Objects.requireNonNull(request, "request must not be null");
 
-        lock.lock();
+        stateMachineLock.lock();
         try {
-            ensureOpen();
-            if (request.term() < currentTerm) {
-                return new InstallSnapshotResponse(currentTerm, false);
-            }
-
-            if (request.term() > currentTerm) {
-                stepDownToFollowerLocked(request.term(), Optional.of(request.leaderId()));
-            } else {
-                if (role == RaftRole.CANDIDATE) {
-                    role = RaftRole.FOLLOWER;
+            lock.lock();
+            try {
+                ensureOpen();
+                if (request.term() < currentTerm) {
+                    return new InstallSnapshotResponse(currentTerm, false);
                 }
-                leaderId = Optional.of(request.leaderId());
-            }
-            resetElectionDeadlineLocked();
 
-            // Ignore stale or already-applied snapshots
-            if (request.lastIncludedIndex() <= commitIndex
-                    || request.lastIncludedIndex() <= snapshotLastIndex) {
-                return new InstallSnapshotResponse(currentTerm, false);
-            }
+                if (request.term() > currentTerm) {
+                    stepDownToFollowerLocked(request.term(), Optional.of(request.leaderId()));
+                } else {
+                    if (role == RaftRole.CANDIDATE) {
+                        role = RaftRole.FOLLOWER;
+                    }
+                    leaderId = Optional.of(request.leaderId());
+                }
+                resetElectionDeadlineLocked();
 
-            Snapshot snapshot = new Snapshot(
-                    request.lastIncludedIndex(),
-                    request.lastIncludedTerm(),
-                    request.data());
-            if (snapshotStore != null) {
-                saveSnapshotUnchecked(snapshot);
-            }
+                // Ignore stale or already-applied snapshots
+                if (request.lastIncludedIndex() <= commitIndex
+                        || request.lastIncludedIndex() <= snapshotLastIndex) {
+                    return new InstallSnapshotResponse(currentTerm, false);
+                }
 
-            Optional<LogEntry> matchingEntry = readUnchecked(request.lastIncludedIndex());
-            if (matchingEntry.isPresent()
-                    && matchingEntry.get().term() == request.lastIncludedTerm()
-                    && wal.firstIndex() > 0) {
-                truncatePrefixUnchecked(request.lastIncludedIndex());
-            } else {
-                resetWalToIndexUnchecked(request.lastIncludedIndex() + 1);
-            }
+                Snapshot snapshot = new Snapshot(
+                        request.lastIncludedIndex(),
+                        request.lastIncludedTerm(),
+                        request.data());
+                if (snapshotStore != null) {
+                    saveSnapshotUnchecked(snapshot);
+                }
 
-            if (stateMachine instanceof SnapshotStateMachine ssm) {
-                ssm.restoreSnapshot(request.data());
-            }
+                Optional<LogEntry> matchingEntry = readUnchecked(request.lastIncludedIndex());
+                if (matchingEntry.isPresent()
+                        && matchingEntry.get().term() == request.lastIncludedTerm()
+                        && wal.firstIndex() > 0) {
+                    truncatePrefixUnchecked(request.lastIncludedIndex());
+                } else {
+                    resetWalToIndexUnchecked(request.lastIncludedIndex() + 1);
+                }
 
-            latestSnapshot = snapshot;
-            snapshotLastIndex = request.lastIncludedIndex();
-            snapshotLastTerm = request.lastIncludedTerm();
-            commitIndex = request.lastIncludedIndex();
-            lastApplied = request.lastIncludedIndex();
-            return new InstallSnapshotResponse(currentTerm, true);
+                if (stateMachine instanceof SnapshotStateMachine ssm) {
+                    ssm.restoreSnapshot(request.data());
+                }
+
+                latestSnapshot = snapshot;
+                snapshotLastIndex = request.lastIncludedIndex();
+                snapshotLastTerm = request.lastIncludedTerm();
+                commitIndex = request.lastIncludedIndex();
+                lastApplied = request.lastIncludedIndex();
+                return new InstallSnapshotResponse(currentTerm, true);
+            } finally {
+                lock.unlock();
+            }
         } finally {
-            lock.unlock();
+            stateMachineLock.unlock();
         }
     }
 
@@ -679,6 +714,7 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
     @Override
     public void close() throws IOException {
         ScheduledExecutorService toShutdown;
+        Thread applierToStop;
         lock.lock();
         try {
             if (closed) {
@@ -687,6 +723,9 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
             closed = true;
             toShutdown = scheduler;
             scheduler = null;
+            applierToStop = applierThread;
+            applierThread = null;
+            applyAvailable.signalAll();
             failPendingProposalsLocked();
         } finally {
             lock.unlock();
@@ -694,6 +733,18 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
 
         if (toShutdown != null) {
             toShutdown.shutdownNow();
+        }
+        if (applierToStop != null && applierToStop != Thread.currentThread()) {
+            try {
+                applierToStop.join(2000L);
+                if (applierToStop.isAlive()) {
+                    applierToStop.interrupt();
+                    applierToStop.join(1000L);
+                }
+            } catch (InterruptedException e) {
+                applierToStop.interrupt();
+                Thread.currentThread().interrupt();
+            }
         }
 
         IOException firstError = null;
@@ -760,6 +811,7 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
     private void handleAppendEntriesResponse(
             String peerId, long sentTerm, AppendEntriesResponse response) {
         ScheduledExecutorService immediateExecutor = null;
+        boolean applySynchronously = false;
         lock.lock();
         try {
             if (closed) {
@@ -777,7 +829,7 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
                 long updatedMatch = Math.max(prevMatch, response.matchIndex());
                 matchIndex.put(peerId, updatedMatch);
                 nextIndex.put(peerId, updatedMatch + 1);
-                advanceCommitIndexLocked();
+                applySynchronously = advanceCommitIndexLocked();
                 if (started && scheduler != null && !scheduler.isShutdown()
                         && updatedMatch > prevMatch && updatedMatch < lastLogIndexLocked()) {
                     immediateExecutor = scheduler;
@@ -804,6 +856,9 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
             lock.unlock();
         }
 
+        if (applySynchronously) {
+            drainCommittedToStateMachine();
+        }
         if (immediateExecutor != null) {
             triggerImmediateReplication(immediateExecutor);
         }
@@ -918,7 +973,7 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
         resetElectionDeadlineLocked();
     }
 
-    private void advanceCommitIndexLocked() {
+    private boolean advanceCommitIndexLocked() {
         long lastLog = lastLogIndexLocked();
         for (long candidateIdx = lastLog; candidateIdx > commitIndex; candidateIdx--) {
             Optional<LogEntry> entry = readUnchecked(candidateIdx);
@@ -935,20 +990,94 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
             }
             if (replicatedCount >= config.quorumSize()) {
                 commitIndex = candidateIdx;
-                applyCommittedEntriesLocked();
+                boolean applySynchronously = signalOrDeferApplyLocked();
                 completePendingProposalsLocked();
-                break;
+                return applySynchronously;
             }
+        }
+        return false;
+    }
+
+    /**
+     * Signals the dedicated applier worker when {@link #start()} is active; otherwise returns
+     * {@code true} so the caller drains committed entries outside {@code RaftNode.lock} in
+     * deterministic single-threaded test mode.
+     */
+    private boolean signalOrDeferApplyLocked() {
+        if (lastApplied >= commitIndex) {
+            return false;
+        }
+        if (started && applierThread != null) {
+            applyAvailable.signal();
+            return false;
+        }
+        return true;
+    }
+
+    private void applierLoop() {
+        while (true) {
+            lock.lock();
+            try {
+                while (!closed && lastApplied >= commitIndex) {
+                    applyAvailable.await();
+                }
+                if (closed) {
+                    return;
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            } finally {
+                lock.unlock();
+            }
+            drainCommittedToStateMachine();
         }
     }
 
-    private void applyCommittedEntriesLocked() {
-        while (lastApplied < commitIndex) {
-            long nextApply = lastApplied + 1;
-            LogEntry entry = readUnchecked(nextApply).orElseThrow(() ->
-                    new IllegalStateException("Missing committed WAL entry at index " + nextApply));
-            stateMachine.apply(entry);
-            lastApplied = nextApply;
+    /**
+     * Applies committed WAL entries in strict sequential index order while holding only
+     * {@code stateMachineLock} (never {@code RaftNode.lock}), preventing slow state machines from
+     * stalling incoming heartbeats, elections, or client proposals.
+     */
+    private void drainCommittedToStateMachine() {
+        stateMachineLock.lock();
+        try {
+            while (true) {
+                List<LogEntry> batch;
+                lock.lock();
+                try {
+                    if (closed || lastApplied >= commitIndex) {
+                        return;
+                    }
+                    long from = lastApplied + 1;
+                    long to = Math.min(commitIndex, from + 255);
+                    batch = new ArrayList<>((int) (to - from + 1));
+                    for (long idx = from; idx <= to; idx++) {
+                        long currentIdx = idx;
+                        batch.add(readUnchecked(currentIdx).orElseThrow(() ->
+                                new IllegalStateException("Missing committed WAL entry at index " + currentIdx)));
+                    }
+                } finally {
+                    lock.unlock();
+                }
+
+                for (LogEntry entry : batch) {
+                    stateMachine.apply(entry);
+                    lock.lock();
+                    try {
+                        if (entry.index() > lastApplied) {
+                            lastApplied = entry.index();
+                        }
+                        if (closed) {
+                            return;
+                        }
+                    } finally {
+                        lock.unlock();
+                    }
+                }
+            }
+        } finally {
+            stateMachineLock.unlock();
         }
     }
 
