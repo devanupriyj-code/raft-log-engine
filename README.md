@@ -147,10 +147,13 @@ Before responding to any `RequestVote` or advancing its term, a node durably per
   - The leader tracks `nextIndex` and `matchIndex` per peer, caps outbound `AppendEntries` batches by count and byte budget, deduplicates in-flight per-peer RPCs (`inFlightReplicationPeers`), and triggers immediate replication on `propose()` when `start()` is active.
   - On `prevLogTerm` mismatch, followers return Raft §5.3 `conflictTerm` and `conflictIndex` hints so the leader jumps past entire conflicting terms in 1 RPC per term instead of $O(N)$ round-trips.
   - Followers truncate diverged uncommitted suffixes via `wal.truncateSuffix()`, strictly guard entries at `index <= commitIndex` from truncation, and catch up from compacted prefixes via `InstallSnapshot` (served from an in-memory cached immutable `Snapshot` outside `RaftNode.lock`).
-- **Commit Safety (§5.4.2):**
+- **Commit Safety & Leader No-Op (§5.4.2):**
   - A leader advances `commitIndex` only for entries from its **current term** once replicated to a quorum — never directly committing prior-term entries by replica count alone.
+  - Immediately upon winning an election, `RaftNode` appends a **0-byte leader no-op entry** at its new term and replicates it immediately, ensuring prior-term replicated entries and post-restart cluster history commit without waiting for a new client write.
   - Follower `commitIndex` advances strictly monotonically (delayed/reordered heartbeats can never regress `commitIndex`).
   - Committed entries are applied sequentially (`lastApplied + 1 .. commitIndex`) to the user-supplied `StateMachine` outside `RaftNode.lock` via a dedicated single-threaded `raft-applier` worker (guarded by strict `stateMachineLock` → `lock` ordering) so slow state machines never stall heartbeats or elections.
+- **Linearizable Reads (§8 `ReadIndex`):**
+  - `readIndex()`, `readCommittedLinearizable(index)`, and `readCommittedRangeLinearizable(from, to)` wait for the leader's current-term no-op entry to commit, confirm leadership via a quorum heartbeat round, and wait until `lastApplied >= readIndex` before reading — preventing partitioned stale leaders from serving stale data.
 - **Deadlock-Free Concurrency & Testability:**
   - `RaftNode` snapshots outbound RPCs under its `ReentrantLock` and **releases the lock before invoking `RaftTransport`**, preventing lock-inversion deadlocks across synchronous or multi-threaded transports.
   - Supports both deterministic manual stepping (`startElection()`, `sendHeartbeats()`) for millisecond-fast unit tests and background timer execution (`start()`) for live clusters.
@@ -174,9 +177,10 @@ Defined in [transport/src/main/proto/raft.proto](transport/src/main/proto/raft.p
 
 - **`LogBroker`:** Wraps `RaftNode` with clean client-facing log semantics:
   - `append(byte[] payload)` — proposes a record to the leader and returns a `CompletableFuture<Long>` completing with the 1-based committed offset once replicated to a quorum; fails immediately on followers with `NotLeaderException` carrying `leaderHint()`.
-  - `read(long offset)` / `readRange(long fromOffset, long toOffsetInclusive)` — strictly bounded by `highWatermark()` (`commitIndex`) so clients **never observe uncommitted entries**.
+  - `readLinearizable(long offset)` / `readRangeLinearizable(long fromOffset, long toOffsetInclusive)` — Raft §8 `ReadIndex` quorum-confirmed linearizable reads guaranteeing a partitioned stale leader cannot serve stale data.
+  - `read(long offset)` / `readLocal(long offset)` and `readRange(...)` / `readRangeLocal(...)` — low-latency local committed reads strictly bounded by `highWatermark()` (`commitIndex`) so clients **never observe uncommitted entries**.
   - `highWatermark()` / `leaderId()` — exposes commit progress and current leader metadata, with null-payload and post-close lifecycle guards.
-- **`RaftHttpServer` & `RaftNodeServerMain`:** Zero-dependency HTTP API (`GET /health`, `GET /status`, `POST /append` with bounded 16 MiB body cap returning `413 Payload Too Large`, `GET /read/{offset}`), snapshot-aware WAL reopen on restart, and reverse-order startup cleanup on partial bind/open failures.
+- **`RaftHttpServer` & `RaftNodeServerMain`:** Zero-dependency HTTP API (`GET /health`, `GET /status`, `POST /append` with bounded 16 MiB body cap returning `413 Payload Too Large`, `GET /read/{offset}` with optional `?consistency=linearizable`), snapshot-aware WAL reopen on restart, and reverse-order startup cleanup on partial bind/open failures.
 
 ---
 
@@ -270,8 +274,12 @@ try (LogBroker broker = new LogBroker(raftNode)) {
     long offset = broker.append("order-created:42".getBytes(StandardCharsets.UTF_8))
             .get(5, TimeUnit.SECONDS);
 
-    // Reads only expose entries committed up to broker.highWatermark()
+    // Local committed read (bounded by broker.highWatermark())
     Optional<LogEntry> committed = broker.read(offset);
+
+    // Quorum-verified linearizable read (Raft §8 ReadIndex)
+    Optional<LogEntry> linearizable = broker.readLinearizable(offset)
+            .get(5, TimeUnit.SECONDS);
 }
 ```
 For a full 3-node gRPC cluster bootstrap example (server startup, peer wiring, leader election, and failover), see [ClusterEndToEndTest.java](broker/src/test/java/com/raftlog/broker/ClusterEndToEndTest.java).
@@ -284,7 +292,8 @@ Once healthy, inspect status, append to the leader, and read committed entries:
 ```bash
 curl -s http://localhost:8081/health
 curl -s -X POST --data "hello-raft" http://localhost:8081/append
-curl -s -i http://localhost:8081/read/1
+curl -s -i http://localhost:8081/read/2
+curl -s -i "http://localhost:8081/read/2?consistency=linearizable"
 ```
 A follower returns `503 Service Unavailable` for `POST /append`. The JSON field `leaderHint` contains the last known leader ID or `null`. The follower also sets `X-Raft-Leader` when the ID is known and contains only valid HTTP header characters (tab or ISO-8859-1 `U+0020`–`U+00FF` excluding `U+007F`).
 
@@ -312,14 +321,14 @@ java -jar bench/target/benchmarks.jar SegmentedWalBenchmark -prof jfr
 
 ## Testing & Crash-Simulation Coverage
 
-All **142 automated tests** across **17 test suites** and **6 modules** compile cleanly under `-Xlint:all -Werror` and run automatically on every PR (with a per-module JUnit summary and automated merge-conflict monitor):
+All **145 automated tests** across **17 test suites** and **6 modules** compile cleanly under `-Xlint:all -Werror` and run automatically on every PR (with a per-module JUnit summary and automated merge-conflict monitor):
 
 | Module | Suites | Tests | What Is Verified |
 | :--- | :---: | :---: | :--- |
 | **`storage`** | 6 | **85** | Binary wire layout, defensive copies, single-bit-flip detection, segment rollover, O(1)/O(log S) reads, contiguous `readRange` reads, reusable 256 KiB direct `appendBatch` streaming, directory `LOCK`, single-segment & multi-segment atomic write-failure rollback, missing prefix detection, prefix compaction (`truncatePrefix`, crash-safe `resetToIndex`, snapshot-aware reopen), exhaustive byte-by-byte torn-write recovery, zero-filled tails, and a 40-cycle crash/truncate/restart loop. |
-| **`raft`** | 5 | **35** | Atomic `FileRaftStateStore` & `FileSnapshotStore` persistence + orphaned `.tmp` cleanup, `RaftConfig` duplicate/self peer validation, single-node & quorum elections, split-vote recovery, Raft §5.4.1 up-to-date check, heartbeat interval cadence, immediate `propose()` replication, Raft §5.3 fast conflict backtracking, `AppendEntries` contiguity & count/byte batch capping, committed-entry truncation guard, monotonic `commitIndex` guard on delayed heartbeats, non-blocking dedicated `StateMachine` applier worker, per-peer in-flight RPC deduplication, conflict truncation, partition healing, Raft §5.4.2 commit safety, and cached `InstallSnapshot` catch-up. |
+| **`raft`** | 5 | **37** | Atomic `FileRaftStateStore` & `FileSnapshotStore` persistence + orphaned `.tmp` cleanup, `RaftConfig` duplicate/self peer validation, single-node & quorum elections, split-vote recovery, Raft §5.4.1 up-to-date check, 0-byte leader no-op commit liveness, heartbeat interval cadence, immediate `propose()` replication, Raft §5.3 fast conflict backtracking, `AppendEntries` contiguity & count/byte batch capping, committed-entry truncation guard, monotonic `commitIndex` guard on delayed heartbeats, non-blocking dedicated `StateMachine` applier worker, per-peer in-flight RPC deduplication, conflict truncation, partition healing, Raft §5.4.2 commit safety, Raft §8 `ReadIndex` quorum confirmation & stale-leader rejection, and cached `InstallSnapshot` catch-up. |
 | **`transport`** | 1 | **4** | Live loopback gRPC `RequestVote`, `AppendEntries`, and `InstallSnapshot` round-trip (empty no-op and full 0–255 binary payloads), unreachable/unknown peer failure handling, and RPC `DEADLINE_EXCEEDED` expiration against slow servers. |
-| **`broker`** | 3 | **13** | Committed-only `highWatermark` isolation, `LogBroker` null-payload & post-close guards, follower `NotLeaderException` hint, failover history, live 3-node gRPC cluster E2E failover + full 3-node restart recovery, snapshot-compacted node WAL restart, partial-startup cleanup, and `RaftHttpServer` endpoints (JSON escaping for node IDs and leader hints, `413` payload cap, `503` closed-broker handling). |
+| **`broker`** | 3 | **14** | Committed-only `highWatermark` isolation, Raft §8 `LogBroker.readLinearizable()` stale-leader partition protection, `LogBroker` null-payload & post-close guards, follower `NotLeaderException` hint, failover history, live 3-node gRPC cluster E2E failover + immediate post-restart history visibility via leader no-op, snapshot-compacted node WAL restart, partial-startup cleanup, and `RaftHttpServer` endpoints (including `?consistency=linearizable`, JSON escaping for node IDs and leader hints, `413` payload cap, `503` closed-broker handling). |
 | **`chaos`** | 1 | **3** | Seeded 5-node deterministic fault-injection simulation (partitions, drops, reordering/duplication, node restarts) asserting zero Election Safety, Log Matching (both term & payload mismatches), and State Machine Safety violations plus bit-for-bit seed reproducibility. |
 | **`bench`** | 1 | **2** | Smoke verification of `RecordCodecBenchmark` and `SegmentedWalBenchmark` harnesses. |
 
@@ -333,7 +342,7 @@ All **142 automated tests** across **17 test suites** and **6 modules** compile 
   - Atomic hard-state store, leader election, log replication & conflict truncation, capped `AppendEntries` batching, gRPC + Protobuf transport, `LogBroker` client API, and live 3-node gRPC cluster E2E tests.
 - **Phase 3 — Compaction, Chaos Testing, Benchmarks, Docker & CI (`chaos`, `bench`, Docker, CI):** *Complete*
   - WAL prefix compaction (`truncatePrefix`), durable snapshots (`FileSnapshotStore`), `InstallSnapshot` gRPC RPC, seeded deterministic `chaos` simulator, JMH/JFR `bench` module, runnable HTTP/gRPC cluster server (`Dockerfile` + `docker-compose.yml`), and GitHub Actions CI.
-- **Beyond Phase 3 (Production Hardening Backlog):** Tracked in [GitHub Issues](https://github.com/devanupriyj-code/raft-log-engine/issues) (Pre-Vote, dynamic membership changes, linearizable `ReadIndex`, leader transfer, chunked snapshot streaming, group-commit batching, Micrometer/Prometheus metrics).
+- **Beyond Phase 3 (Production Hardening Backlog):** Tracked in [GitHub Issues](https://github.com/devanupriyj-code/raft-log-engine/issues) (Pre-Vote, dynamic membership changes, leader transfer, chunked snapshot streaming, group-commit batching, Micrometer/Prometheus metrics).
 
 ---
 
