@@ -51,11 +51,14 @@ Phase 2 builds a fault-tolerant, multi-node Raft consensus layer, a non-blocking
    - Followers validate `prevLogIndex` / `prevLogTerm` and strict index contiguity before mutating the WAL.
    - Conflicting uncommitted suffix entries are truncated via `wal.truncateSuffix()`, while entries at `index <= commitIndex` are strictly guarded against truncation.
    - On `prevLogTerm` mismatch, the follower computes `conflictTerm` and `conflictIndex` (the first index of `conflictTerm`, or `lastLogIndex + 1` if its log is too short). The leader jumps `nextIndex` directly past the conflicting term (or to its own last index of `conflictTerm` + 1), reconciling long diverged suffixes in **1 RPC per conflicting term** instead of $O(N)$ round-trips.
-4. **Leader Commit Safety (§5.4.2):** A leader only advances `commitIndex` to index $N$ when a majority of nodes have `matchIndex >= N` **and** `log[N].term == currentTerm`. Prior-term entries are committed indirectly once a current-term entry reaches quorum.
+4. **Leader Commit Safety & No-Op Liveness (§5.4.2):** A leader only advances `commitIndex` to index $N$ when a majority of nodes have `matchIndex >= N` **and** `log[N].term == currentTerm`. Immediately upon winning an election, `becomeLeaderLocked()` appends a 0-byte no-op entry at `currentTerm` (`leaderNoOpIndex`) and triggers immediate replication so prior-term entries and post-restart history commit without waiting for a new client write.
 5. **Bounded Replication & Pipelining Protection:**
    - Outbound `AppendEntries` batches are bounded by `maxEntriesPerAppend` and `maxBytesPerAppend` (`RaftConfig`) to prevent OOM or gRPC frame overflow when catching up lagging followers.
    - `inFlightReplicationPeers` ensures at most one replication RPC is in flight per peer at any instant, preventing heartbeat pile-ups against slow peers.
    - When `start()` is active, `propose()` immediately schedules `sendHeartbeats()` on the background executor rather than waiting for the next periodic heartbeat tick.
+6. **Linearizable Reads (§8 `ReadIndex`):**
+   - `RaftNode.readIndex()` verifies leadership via a quorum heartbeat round after the leader's no-op entry has committed, records the leader's `commitIndex` as `readIndex`, and completes only once `lastApplied >= readIndex` (or fails immediately if the leader steps down, loses quorum, or closes).
+   - `readCommittedLinearizable(index)` and `readCommittedRangeLinearizable(from, to)` compose `readIndex()` with bounded WAL reads so partitioned stale leaders can never serve stale data.
 
 ---
 
@@ -92,8 +95,9 @@ Offset   0               4               8                       16             
 
 ## 4. Concurrency & Locking Model (`RaftNode`)
 
-- All mutable consensus state (`currentTerm`, `votedFor`, `role`, `commitIndex`, `lastApplied`, `nextIndex`, `matchIndex`, `pendingProposals`, `latestSnapshot`) is guarded by a single `ReentrantLock` (`RaftNode.lock`).
-- **No Network I/O Under Lock:** `startElection()` and `sendHeartbeats()` snapshot outbound RPC descriptors under `lock`, release `lock`, and only then dispatch asynchronous `RaftTransport` calls.
+- All mutable consensus state (`currentTerm`, `votedFor`, `role`, `commitIndex`, `lastApplied`, `leaderNoOpIndex`, `nextIndex`, `matchIndex`, `pendingProposals`, `pendingReadIndexes`, `latestSnapshot`) is guarded by a single `ReentrantLock` (`RaftNode.lock`).
+- **Non-Blocking State Machine Applier:** Committed entries are applied on a dedicated single-threaded `raft-applier` worker outside `RaftNode.lock`, preserving strict `stateMachineLock` → `lock` ordering so slow `StateMachine.apply()` calls never stall heartbeats or elections.
+- **No Network I/O Under Lock:** `startElection()`, `sendHeartbeats()`, and `readIndex()` snapshot outbound RPC descriptors under `lock`, release `lock`, and only then dispatch asynchronous `RaftTransport` calls.
 - **No Disk Snapshot Load Under Lock:** `RaftNode` caches the latest immutable `Snapshot` reference in memory; `InstallSnapshotRequest` construction (and any fallback disk read) occurs outside `RaftNode.lock`.
 - **Dual Execution Modes:**
   - *Deterministic mode* (before `start()`): No background threads run; tests step elections and replication explicitly via `startElection()` and `sendHeartbeats()`.
@@ -121,10 +125,10 @@ Defined in [`transport/src/main/proto/raft.proto`](../transport/src/main/proto/r
 - **`LogBroker`:**
   - **Write Durability:** `append(byte[] payload)` delegates to `RaftNode.propose(payload)` and completes with the 1-based committed log offset only after a majority quorum persists the entry to their WALs.
   - **Leader Routing:** Calling `append()` on a follower fails with `NotLeaderException` carrying `Optional<String> leaderHint()`.
-  - **High-Watermark Isolation:** `read(offset)` and `readRange(from, to)` clamp strictly to `commitIndex` (`highWatermark()`). Uncommitted local entries (e.g., on a partitioned stale leader) are never exposed to readers.
+  - **Linearizable & High-Watermark Reads:** `readLinearizable(offset)` and `readRangeLinearizable(from, to)` execute Raft §8 `ReadIndex` quorum confirmation before reading so partitioned leaders cannot serve stale data. `read(offset)` / `readLocal(offset)` and `readRange(...)` / `readRangeLocal(...)` perform local committed reads clamped strictly to `commitIndex` (`highWatermark()`), ensuring uncommitted local entries are never exposed.
   - **Lifecycle Guards:** Rejects `null` payloads with `NullPointerException` and fails/throws `IllegalStateException` on all operations after `close()`.
 - **`RaftHttpServer` & `RaftNodeServerMain`:**
-  - Exposes `POST /append`, `GET /read/{offset}`, `GET /health`, and `GET /status`.
+  - Exposes `POST /append`, `GET /read/{offset}` (supporting optional `?consistency=linearizable`), `GET /health`, and `GET /status`.
   - Enforces a bounded payload read limit (default `16 MiB`), returning `413 Payload Too Large` without buffering unbounded request bodies.
-  - Wraps every handler in a structured error barrier (`400`, `413`, `503` with `X-Raft-Leader`, `500`) that always closes `HttpExchange`.
+  - Wraps every handler in a structured error barrier (`400`, `413`, `503` with `X-Raft-Leader` for `NOT_LEADER` or `QUORUM_UNAVAILABLE`, `504` on linearizable read timeout, `500`) that always closes `HttpExchange`.
   - `RaftNodeServerMain.startNode()` loads `FileSnapshotStore` before opening `SegmentedWal` (via `openWithSnapshotIndex`) and rolls back all initialized resources in reverse order if startup fails partway.
