@@ -320,7 +320,12 @@ public final class ChaosCluster implements AutoCloseable {
             }
         }
 
-        // 2. Log Matching: identical (index, term) entries across nodes must have identical payloads
+        // 2. Log Matching & Commit Safety: committed entries at the same index must match in both term and payload
+        logMatchingViolations += countCommittedLogMatchingViolations(live);
+    }
+
+    static int countCommittedLogMatchingViolations(List<RaftNode> live) throws IOException {
+        int violations = 0;
         for (int i = 0; i < live.size(); i++) {
             RaftNode a = live.get(i);
             for (int j = i + 1; j < live.size(); j++) {
@@ -330,13 +335,17 @@ public final class ChaosCluster implements AutoCloseable {
                     Optional<LogEntry> ea = a.readCommitted(idx);
                     Optional<LogEntry> eb = b.readCommitted(idx);
                     if (ea.isPresent() && eb.isPresent()
-                            && ea.get().term() == eb.get().term()
-                            && !Arrays.equals(ea.get().payload(), eb.get().payload())) {
-                        logMatchingViolations++;
+                            && !committedEntriesMatch(ea.get(), eb.get())) {
+                        violations++;
                     }
                 }
             }
         }
+        return violations;
+    }
+
+    static boolean committedEntriesMatch(LogEntry a, LogEntry b) {
+        return a.term() == b.term() && Arrays.equals(a.payload(), b.payload());
     }
 
     private RaftTransport createTransportFor(String senderId) {

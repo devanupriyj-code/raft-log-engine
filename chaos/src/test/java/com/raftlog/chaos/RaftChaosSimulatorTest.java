@@ -1,9 +1,23 @@
 package com.raftlog.chaos;
 
+import com.raftlog.raft.AppendEntriesRequest;
+import com.raftlog.raft.AppendEntriesResponse;
+import com.raftlog.raft.FileRaftStateStore;
+import com.raftlog.raft.RaftConfig;
+import com.raftlog.raft.RaftNode;
+import com.raftlog.raft.RaftTransport;
+import com.raftlog.raft.RequestVoteRequest;
+import com.raftlog.raft.RequestVoteResponse;
+import com.raftlog.storage.LogEntry;
+import com.raftlog.storage.SegmentedWal;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -66,5 +80,68 @@ class RaftChaosSimulatorTest {
         assertThat(firstRun.electionSafetyViolations()).isZero();
         assertThat(firstRun.logMatchingViolations()).isZero();
         assertThat(firstRun.stateMachineSafetyViolations()).isZero();
+    }
+
+    @Test
+    void invariantCheckerFlagsBothCommittedTermMismatchAndPayloadMismatch() throws Exception {
+        RaftTransport noopTransport = new RaftTransport() {
+            @Override
+            public CompletableFuture<RequestVoteResponse> sendRequestVote(
+                    String peerId, RequestVoteRequest request) {
+                return CompletableFuture.completedFuture(new RequestVoteResponse(request.term(), false));
+            }
+
+            @Override
+            public CompletableFuture<AppendEntriesResponse> sendAppendEntries(
+                    String peerId, AppendEntriesRequest request) {
+                return CompletableFuture.completedFuture(new AppendEntriesResponse(request.term(), false, 0L));
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        RaftConfig cfgA = new RaftConfig(
+                "n1", List.of("n2"), Duration.ofMillis(150), Duration.ofMillis(300), Duration.ofMillis(50));
+        RaftConfig cfgB = new RaftConfig(
+                "n2", List.of("n1"), Duration.ofMillis(150), Duration.ofMillis(300), Duration.ofMillis(50));
+        RaftConfig cfgC = new RaftConfig(
+                "n3", List.of("n1"), Duration.ofMillis(150), Duration.ofMillis(300), Duration.ofMillis(50));
+
+        try (RaftNode a = new RaftNode(
+                cfgA,
+                SegmentedWal.open(tempDir.resolve("inv-a-wal")),
+                FileRaftStateStore.open(tempDir.resolve("inv-a-state.bin")),
+                noopTransport,
+                entry -> {});
+             RaftNode b = new RaftNode(
+                     cfgB,
+                     SegmentedWal.open(tempDir.resolve("inv-b-wal")),
+                     FileRaftStateStore.open(tempDir.resolve("inv-b-state.bin")),
+                     noopTransport,
+                     entry -> {});
+             RaftNode c = new RaftNode(
+                     cfgC,
+                     SegmentedWal.open(tempDir.resolve("inv-c-wal")),
+                     FileRaftStateStore.open(tempDir.resolve("inv-c-state.bin")),
+                     noopTransport,
+                     entry -> {})) {
+
+            byte[] x = "x".getBytes(StandardCharsets.UTF_8);
+            byte[] y = "y".getBytes(StandardCharsets.UTF_8);
+
+            // Node A commits (index=1, term=1, "x")
+            a.handleAppendEntries(new AppendEntriesRequest(1L, "n0", 0L, 0L, List.of(new LogEntry(1L, 1L, x)), 1L));
+            // Node B commits (index=1, term=2, "y") -> DIFFERENT TERM at same committed index!
+            b.handleAppendEntries(new AppendEntriesRequest(2L, "n0", 0L, 0L, List.of(new LogEntry(2L, 1L, y)), 1L));
+            // Node C commits (index=1, term=1, "y") -> SAME TERM, different payload!
+            c.handleAppendEntries(new AppendEntriesRequest(1L, "n0", 0L, 0L, List.of(new LogEntry(1L, 1L, y)), 1L));
+
+            assertThat(ChaosCluster.countCommittedLogMatchingViolations(List.of(a, a))).isZero();
+            assertThat(ChaosCluster.countCommittedLogMatchingViolations(List.of(a, b))).isEqualTo(1);
+            assertThat(ChaosCluster.countCommittedLogMatchingViolations(List.of(a, c))).isEqualTo(1);
+            assertThat(ChaosCluster.countCommittedLogMatchingViolations(List.of(b, c))).isEqualTo(1);
+        }
     }
 }
