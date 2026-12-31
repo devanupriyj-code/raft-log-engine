@@ -327,6 +327,23 @@ class RaftHttpServerTest {
             assertThat(new String(readOk.body(), StandardCharsets.UTF_8)).isEqualTo("hello-http-raft");
             assertThat(readOk.headers().firstValue("X-Raft-Index")).contains(committedOffset);
 
+            // GET /read/<offset>?consistency=linearizable succeeds on leader and returns 503 on follower
+            HttpResponse<byte[]> linearReadOk = client.send(
+                    HttpRequest.newBuilder(
+                            URI.create(leaderBase + "/read/" + committedOffset + "?consistency=linearizable"))
+                            .GET().build(),
+                    HttpResponse.BodyHandlers.ofByteArray());
+            assertThat(linearReadOk.statusCode()).isEqualTo(200);
+            assertThat(new String(linearReadOk.body(), StandardCharsets.UTF_8)).isEqualTo("hello-http-raft");
+
+            HttpResponse<String> followerLinearRead = client.send(
+                    HttpRequest.newBuilder(
+                            URI.create(followerBase + "/read/" + committedOffset + "?consistency=linearizable"))
+                            .GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(followerLinearRead.statusCode()).isEqualTo(503);
+            assertThat(followerLinearRead.headers().firstValue("X-Raft-Leader")).contains(leaderId);
+
             // Missing offset -> 404; invalid offset -> 400
             HttpResponse<String> notFound = client.send(
                     HttpRequest.newBuilder(URI.create(leaderBase + "/read/999")).GET().build(),

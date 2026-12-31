@@ -159,6 +159,12 @@ class LogBrokerTest {
             assertThatThrownBy(() -> broker.append(bytes("after-close")).get())
                     .isInstanceOf(ExecutionException.class)
                     .hasCauseInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> broker.readLinearizable(1L).get())
+                    .isInstanceOf(ExecutionException.class)
+                    .hasCauseInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> broker.readRangeLinearizable(1L, 5L).get())
+                    .isInstanceOf(ExecutionException.class)
+                    .hasCauseInstanceOf(IllegalStateException.class);
             assertThatThrownBy(() -> broker.read(1L))
                     .isInstanceOf(IllegalStateException.class);
             assertThatThrownBy(() -> broker.readRange(1L, 5L))
@@ -167,6 +173,55 @@ class LogBrokerTest {
                     .isInstanceOf(IllegalStateException.class);
             assertThatThrownBy(broker::leaderId)
                     .isInstanceOf(IllegalStateException.class);
+        }
+    }
+
+    @Test
+    void linearizableReadPreventsPartitionedLeaderFromServingStaleData() throws Exception {
+        BrokerTestNetwork net = new BrokerTestNetwork();
+        List<String> nodes = List.of("n1", "n2", "n3");
+
+        try (RaftNode n1 = createNode("n1", nodes, net);
+             RaftNode n2 = createNode("n2", nodes, net);
+             RaftNode n3 = createNode("n3", nodes, net);
+             LogBroker broker1 = new LogBroker(n1);
+             LogBroker broker2 = new LogBroker(n2)) {
+
+            n1.startElection();
+            CompletableFuture<Long> f1 = broker1.append(bytes("committed-v1"));
+            n1.sendHeartbeats();
+            n1.sendHeartbeats();
+            long idx1 = f1.get();
+
+            // Healthy leader serves linearizable reads; follower rejects with NotLeaderException("n1")
+            assertThat(broker1.readLinearizable(idx1).get())
+                    .map(LogEntry::payload).contains(bytes("committed-v1"));
+            assertThat(broker1.readRangeLinearizable(idx1, idx1).get())
+                    .extracting(LogEntry::payload).containsExactly(bytes("committed-v1"));
+            assertThatThrownBy(() -> broker2.readLinearizable(idx1).get())
+                    .isInstanceOf(ExecutionException.class)
+                    .hasCauseInstanceOf(NotLeaderException.class);
+
+            // Partition n1 from {n2, n3}: readLocal still reads local WAL, but readLinearizable MUST fail!
+            net.isolate("n1");
+            assertThat(broker1.readLocal(idx1)).map(LogEntry::payload).contains(bytes("committed-v1"));
+            assertThatThrownBy(() -> broker1.readLinearizable(idx1).get())
+                    .isInstanceOf(ExecutionException.class)
+                    .hasCauseInstanceOf(IOException.class);
+            assertThatThrownBy(() -> broker1.readRangeLinearizable(idx1, idx1).get())
+                    .isInstanceOf(ExecutionException.class)
+                    .hasCauseInstanceOf(IOException.class);
+
+            // New leader n2 commits v2 on majority {n2, n3} and serves fresh linearizable reads
+            n2.startElection();
+            CompletableFuture<Long> f2 = broker2.append(bytes("committed-v2"));
+            n2.sendHeartbeats();
+            n2.sendHeartbeats();
+            long idx2 = f2.get();
+
+            assertThat(n3.commitIndex()).isEqualTo(idx2);
+            assertThat(broker2.readLinearizable(idx2).get())
+                    .map(LogEntry::payload).contains(bytes("committed-v2"));
         }
     }
 

@@ -737,6 +737,61 @@ class RaftNodeReplicationTest {
         }
     }
 
+    @Test
+    void readIndexConfirmsQuorumOnHealthyLeaderAndRejectsPartitionedOrSteppedDownLeader() throws Exception {
+        InMemoryNetwork net = new InMemoryNetwork();
+        List<String> nodes = List.of("n1", "n2", "n3");
+
+        try (RaftNode n1 = createNode("n1", nodes, net, new ArrayList<>());
+             RaftNode n2 = createNode("n2", nodes, net, new ArrayList<>());
+             RaftNode n3 = createNode("n3", nodes, net, new ArrayList<>())) {
+
+            n1.startElection(); // term 1
+            CompletableFuture<Long> write1 = n1.propose(bytes("val-1"));
+            n1.sendHeartbeats();
+            n1.sendHeartbeats();
+            long idx1 = write1.get();
+
+            // Healthy leader confirms ReadIndex; follower rejects with NotLeaderException("n1")
+            assertThat(n1.readIndex().get()).isEqualTo(idx1);
+            assertThat(n1.readCommittedLinearizable(idx1).get())
+                    .map(LogEntry::payload).contains(bytes("val-1"));
+            assertThatThrownBy(() -> n2.readIndex().get())
+                    .isInstanceOf(ExecutionException.class)
+                    .hasCauseInstanceOf(NotLeaderException.class)
+                    .cause()
+                    .satisfies(e -> assertThat(((NotLeaderException) e).leaderHint()).contains("n1"));
+
+            // Partition old leader n1: n1 still believes it is LEADER, but ReadIndex must fail (no quorum)
+            net.isolate("n1");
+            assertThat(n1.role()).isEqualTo(RaftRole.LEADER);
+            assertThatThrownBy(() -> n1.readIndex().get())
+                    .isInstanceOf(ExecutionException.class)
+                    .hasCauseInstanceOf(IOException.class);
+
+            // Majority {n2, n3} elects n2 in term 2 and commits val-2
+            n2.startElection();
+            CompletableFuture<Long> write2 = n2.propose(bytes("val-2"));
+            n2.sendHeartbeats();
+            n2.sendHeartbeats();
+            long idx2 = write2.get();
+            assertThat(n2.readIndex().get()).isEqualTo(idx2);
+            assertThat(n2.readCommittedLinearizable(idx2).get())
+                    .map(LogEntry::payload).contains(bytes("val-2"));
+
+            // Heal partition BEFORE n2 sends a heartbeat to n1: n1's ReadIndex discovers term 2,
+            // forces immediate step-down to FOLLOWER, and rejects with NotLeaderException!
+            net.heal("n1");
+            assertThat(n1.role()).isEqualTo(RaftRole.LEADER);
+            assertThatThrownBy(() -> n1.readIndex().get())
+                    .isInstanceOf(ExecutionException.class)
+                    .hasCauseInstanceOf(NotLeaderException.class);
+            assertThat(n1.role()).isEqualTo(RaftRole.FOLLOWER);
+            assertThat(n1.currentTerm()).isEqualTo(2L);
+            assertThat(n3.currentTerm()).isEqualTo(2L);
+        }
+    }
+
     private RaftNode createNode(
             String nodeId, List<String> allNodes, InMemoryNetwork net, List<LogEntry> applied)
             throws IOException {

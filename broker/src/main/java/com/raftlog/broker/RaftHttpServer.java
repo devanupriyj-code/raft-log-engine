@@ -203,7 +203,40 @@ public final class RaftHttpServer implements AutoCloseable {
             return;
         }
 
-        Optional<LogEntry> found = broker.read(offset);
+        Optional<LogEntry> found;
+        if (isLinearizableRead(exchange.getRequestURI().getQuery())) {
+            try {
+                found = broker.readLinearizable(offset)
+                        .get(APPEND_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            } catch (ExecutionException e) {
+                Throwable cause = e.getCause();
+                if (cause instanceof NotLeaderException notLeader) {
+                    setLeaderHintHeader(exchange, notLeader);
+                    String json = "{\"error\":\"NOT_LEADER\",\"leaderHint\":"
+                            + jsonOptional(notLeader.leaderHint()) + "}";
+                    sendJson(exchange, 503, json);
+                } else if (cause instanceof IOException) {
+                    sendJson(exchange, 503, "{\"error\":\"QUORUM_UNAVAILABLE\"}");
+                } else if (cause instanceof IllegalStateException) {
+                    sendJson(exchange, 503, "{\"error\":\"SERVICE_UNAVAILABLE\"}");
+                } else if (cause instanceof IllegalArgumentException) {
+                    sendJson(exchange, 400, "{\"error\":\"BAD_REQUEST\"}");
+                } else {
+                    sendJson(exchange, 500, "{\"error\":\"INTERNAL_ERROR\"}");
+                }
+                return;
+            } catch (TimeoutException e) {
+                sendJson(exchange, 504, "{\"error\":\"READ_TIMEOUT\"}");
+                return;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                sendJson(exchange, 503, "{\"error\":\"INTERRUPTED\"}");
+                return;
+            }
+        } else {
+            found = broker.read(offset);
+        }
+
         if (found.isEmpty()) {
             sendJson(exchange, 404, "{\"error\":\"NOT_FOUND\"}");
             return;
@@ -222,6 +255,25 @@ public final class RaftHttpServer implements AutoCloseable {
         } else {
             exchange.getResponseBody().close();
         }
+    }
+
+    private static boolean isLinearizableRead(String query) {
+        if (query == null || query.isEmpty()) {
+            return false;
+        }
+        for (String param : query.split("&")) {
+            if ("consistency=linearizable".equalsIgnoreCase(param.trim())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void setLeaderHintHeader(HttpExchange exchange, NotLeaderException notLeader) {
+        notLeader.leaderHint()
+                .filter(hint -> hint.chars().allMatch(
+                        ch -> ch == '\t' || (ch >= 0x20 && ch <= 0xFF && ch != 0x7F)))
+                .ifPresent(hint -> exchange.getResponseHeaders().set("X-Raft-Leader", hint));
     }
 
     private static HttpHandler safeHandle(HttpHandler delegate) {
