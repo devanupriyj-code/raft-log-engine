@@ -1,8 +1,10 @@
 package com.raftlog.raft;
 
 import java.time.Duration;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * Immutable configuration for a {@link RaftNode}.
@@ -45,12 +47,16 @@ public record RaftConfig(
         }
         Objects.requireNonNull(peerIds, "peerIds must not be null");
         peerIds = List.copyOf(peerIds);
+        Set<String> seenPeers = new HashSet<>(peerIds.size());
         for (String peerId : peerIds) {
             if (peerId == null || peerId.isBlank()) {
                 throw new IllegalArgumentException("peerIds must not contain null or blank entries");
             }
             if (peerId.equals(nodeId)) {
                 throw new IllegalArgumentException("peerIds must not contain self nodeId: " + nodeId);
+            }
+            if (!seenPeers.add(peerId)) {
+                throw new IllegalArgumentException("peerIds must not contain duplicate peerId: " + peerId);
             }
         }
         Objects.requireNonNull(electionTimeoutMin, "electionTimeoutMin must not be null");

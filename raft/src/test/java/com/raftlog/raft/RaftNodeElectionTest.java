@@ -21,6 +21,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Deterministic unit tests for Raft leader election safety and vote-granting rules (Raft §5.2, §5.4.1).
@@ -313,6 +314,26 @@ class RaftNodeElectionTest {
             assertThat(n3.currentTerm()).isEqualTo(2L);
             assertThat(n4.currentTerm()).isEqualTo(2L);
         }
+    }
+
+    @Test
+    void raftConfigRejectsDuplicateSelfAndBlankPeerIds() {
+        assertThatThrownBy(() -> new RaftConfig(
+                "n1", List.of("n2", "n2", "n3"),
+                Duration.ofMillis(150), Duration.ofMillis(300), Duration.ofMillis(50)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("duplicate");
+
+        assertThatThrownBy(() -> new RaftConfig(
+                "n1", List.of("n1", "n2"),
+                Duration.ofMillis(150), Duration.ofMillis(300), Duration.ofMillis(50)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("self");
+
+        assertThatThrownBy(() -> new RaftConfig(
+                "n1", List.of("n2", "   "),
+                Duration.ofMillis(150), Duration.ofMillis(300), Duration.ofMillis(50)))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     private RaftNode createNode(String nodeId, List<String> allNodes, InMemoryNetwork net) throws IOException {
