@@ -255,25 +255,69 @@ public final class SegmentedWal implements WriteAheadLog {
                 frameSizes[i] = RecordCodec.encodedSize(entry);
             }
 
-            int cursor = 0;
-            while (cursor < entries.size()) {
-                LogSegment target = maybeRollOverLocked(frameSizes[cursor]);
-                long projectedSize = target.sizeBytes() + frameSizes[cursor];
-                int chunkEnd = cursor + 1;
+            int originalSegmentCount = segments.size();
+            long rollbackFromIndex = expectedIndex;
+            try {
+                int cursor = 0;
+                while (cursor < entries.size()) {
+                    LogSegment target = maybeRollOverLocked(frameSizes[cursor]);
+                    long projectedSize = target.sizeBytes() + frameSizes[cursor];
+                    int chunkEnd = cursor + 1;
 
-                while (chunkEnd < entries.size()
-                        && projectedSize + frameSizes[chunkEnd] <= maxSegmentSizeBytes) {
-                    projectedSize += frameSizes[chunkEnd];
-                    chunkEnd++;
+                    while (chunkEnd < entries.size()
+                            && projectedSize + frameSizes[chunkEnd] <= maxSegmentSizeBytes) {
+                        projectedSize += frameSizes[chunkEnd];
+                        chunkEnd++;
+                    }
+
+                    boolean isFinalChunk = (chunkEnd == entries.size());
+                    // Non-final chunks will be synced by active.seal() on the immediate rollover.
+                    target.appendBatch(entries.subList(cursor, chunkEnd), isFinalChunk && syncOnAppend);
+                    cursor = chunkEnd;
                 }
-
-                boolean isFinalChunk = (chunkEnd == entries.size());
-                // Non-final chunks will be synced by active.seal() on the immediate rollover.
-                target.appendBatch(entries.subList(cursor, chunkEnd), isFinalChunk && syncOnAppend);
-                cursor = chunkEnd;
+            } catch (IOException | RuntimeException e) {
+                rollbackBatchLocked(originalSegmentCount, rollbackFromIndex, e);
+                throw e;
             }
         } finally {
             lock.writeLock().unlock();
+        }
+    }
+
+    private void rollbackBatchLocked(int originalSegmentCount, long rollbackFromIndex, Throwable primary) {
+        boolean deletedAny = false;
+        for (int i = segments.size() - 1; i >= originalSegmentCount; i--) {
+            LogSegment added = segments.remove(i);
+            try {
+                added.close();
+            } catch (IOException suppressed) {
+                primary.addSuppressed(suppressed);
+            }
+            try {
+                Files.deleteIfExists(added.path());
+                deletedAny = true;
+            } catch (IOException suppressed) {
+                primary.addSuppressed(suppressed);
+            }
+        }
+
+        if (!segments.isEmpty()) {
+            LogSegment originalActive = segments.get(originalSegmentCount - 1);
+            if (!originalActive.isEmpty() && rollbackFromIndex <= originalActive.lastIndex()) {
+                try {
+                    originalActive.truncateFrom(rollbackFromIndex);
+                } catch (IOException suppressed) {
+                    primary.addSuppressed(suppressed);
+                }
+            }
+        }
+
+        if (deletedAny) {
+            try {
+                syncDirectory(directory);
+            } catch (IOException suppressed) {
+                primary.addSuppressed(suppressed);
+            }
         }
     }
 
