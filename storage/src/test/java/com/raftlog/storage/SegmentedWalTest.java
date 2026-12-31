@@ -598,6 +598,55 @@ class SegmentedWalTest {
         }
     }
 
+    @Test
+    void appendBatchRollsBackEarlierSegmentsWhenLaterRolloverFails() throws IOException {
+        Path walDir = tempDir.resolve("wal-atomic-batch");
+        // 40B per entry, 100B cap => 2 entries per segment ([1,2], [3,4], [5,6])
+        long maxSegmentBytes = 100L;
+        LogEntry e1 = entry(1L, 1L, "entry---00000001");
+        List<LogEntry> batch = List.of(
+                entry(1L, 2L, "entry---00000002"),
+                entry(1L, 3L, "entry---00000003"),
+                entry(1L, 4L, "entry---00000004"),
+                entry(1L, 5L, "entry---00000005"),
+                entry(1L, 6L, "entry---00000006")
+        );
+
+        try (SegmentedWal wal = SegmentedWal.open(walDir, maxSegmentBytes)) {
+            wal.append(e1);
+            assertThat(wal.segmentCount()).isEqualTo(1);
+
+            // Block creation of segment 3 (baseIndex=5) so chunk 1 (index 2) and chunk 2 (indices 3..4)
+            // succeed before chunk 3 rollover throws IOException.
+            Path blockingDir = walDir.resolve(LogSegment.fileName(5L));
+            Files.createDirectory(blockingDir);
+
+            assertThatThrownBy(() -> wal.appendBatch(batch))
+                    .isInstanceOf(IOException.class);
+
+            // Entire multi-segment batch must be rolled back cleanly back to index 1
+            assertThat(wal.segmentCount()).isEqualTo(1);
+            assertThat(wal.lastIndex()).isEqualTo(1L);
+            assertThat(wal.read(1L)).contains(e1);
+            assertThat(wal.read(2L)).isEmpty();
+            assertThat(wal.read(3L)).isEmpty();
+            assertThat(Files.exists(walDir.resolve(LogSegment.fileName(3L)))).isFalse();
+
+            // Once obstruction is removed, re-running the exact same batch succeeds cleanly
+            Files.delete(blockingDir);
+            wal.appendBatch(batch);
+            assertThat(wal.segmentCount()).isEqualTo(3);
+            assertThat(wal.lastIndex()).isEqualTo(6L);
+            assertThat(wal.readRange(1L, 6L)).containsExactly(
+                    e1, batch.get(0), batch.get(1), batch.get(2), batch.get(3), batch.get(4));
+        }
+
+        try (SegmentedWal reopened = SegmentedWal.open(walDir, maxSegmentBytes)) {
+            assertThat(reopened.lastIndex()).isEqualTo(6L);
+            assertThat(reopened.segmentCount()).isEqualTo(3);
+        }
+    }
+
     private static LogEntry entry(long term, long index, String payload) {
         return new LogEntry(term, index, payload.getBytes(StandardCharsets.UTF_8));
     }
