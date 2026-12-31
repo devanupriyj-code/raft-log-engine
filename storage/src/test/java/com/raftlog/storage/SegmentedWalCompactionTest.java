@@ -147,6 +147,46 @@ class SegmentedWalCompactionTest {
         }
     }
 
+    @Test
+    void resetToIndexPreservesExistingSegmentsOnCreateFailureAndHandlesExistingBaseIndex() throws IOException {
+        Path walDir = tempDir.resolve("wal-reset-safe");
+        long maxSegmentBytes = 100L;
+
+        try (SegmentedWal wal = SegmentedWal.open(walDir, maxSegmentBytes)) {
+            for (int i = 1; i <= 6; i++) {
+                wal.append(entry(1L, i, String.format("entry---%08d", i)));
+            }
+            assertThat(wal.segmentCount()).isEqualTo(3);
+
+            // Force LogSegment.open() for baseIndex=50 to fail with IOException by placing a directory there
+            Path blockingDir = walDir.resolve(LogSegment.fileName(50L));
+            Files.createDirectory(blockingDir);
+
+            assertThatThrownBy(() -> wal.resetToIndex(50L))
+                    .isInstanceOf(IOException.class);
+
+            // WAL must still be completely intact (no 0-segment state or lost entries)
+            assertThat(wal.segmentCount()).isEqualTo(3);
+            assertThat(wal.firstIndex()).isEqualTo(1L);
+            assertThat(wal.lastIndex()).isEqualTo(6L);
+            assertThat(wal.read(1L)).isPresent();
+            assertThat(wal.read(6L)).isPresent();
+
+            Files.delete(blockingDir);
+
+            // Resetting to a colliding existing baseIndex (3L) must truncate/reuse that segment cleanly
+            wal.resetToIndex(3L);
+            assertThat(wal.segmentCount()).isEqualTo(1);
+            assertThat(wal.firstIndex()).isZero();
+            assertThat(wal.lastIndex()).isZero();
+            assertThat(listWalFiles(walDir)).containsExactly("00000000000000000003.wal");
+
+            LogEntry e3 = entry(2L, 3L, "after-reset-3");
+            assertThat(wal.append(e3)).isEqualTo(3L);
+            assertThat(wal.read(3L)).contains(e3);
+        }
+    }
+
     private static LogEntry entry(long term, long index, String payload) {
         return new LogEntry(term, index, payload.getBytes(StandardCharsets.UTF_8));
     }

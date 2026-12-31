@@ -434,16 +434,62 @@ public final class SegmentedWal implements WriteAheadLog {
         lock.writeLock().lock();
         try {
             ensureOpen();
+
+            LogSegment matching = null;
+            for (LogSegment seg : segments) {
+                if (seg.baseIndex() == nextBaseIndex) {
+                    matching = seg;
+                    break;
+                }
+            }
+
+            if (matching != null) {
+                matching.truncateFrom(nextBaseIndex);
+                List<LogSegment> toRemove = new ArrayList<>(segments.size() - 1);
+                for (LogSegment seg : segments) {
+                    if (seg != matching) {
+                        toRemove.add(seg);
+                    }
+                }
+                segments.clear();
+                segments.add(matching);
+                for (LogSegment old : toRemove) {
+                    old.close();
+                    Files.deleteIfExists(old.path());
+                }
+                if (!toRemove.isEmpty()) {
+                    syncDirectory(directory);
+                }
+                return;
+            }
+
+            // Create and sync the replacement segment BEFORE removing old segments so a failure
+            // or crash never leaves zero segments on disk or an empty in-memory segments list.
+            Path freshPath = directory.resolve(LogSegment.fileName(nextBaseIndex));
+            LogSegment fresh = LogSegment.open(freshPath, nextBaseIndex, true);
+            try {
+                syncDirectory(directory);
+            } catch (IOException | RuntimeException e) {
+                try {
+                    fresh.close();
+                } catch (IOException suppressed) {
+                    e.addSuppressed(suppressed);
+                }
+                try {
+                    Files.deleteIfExists(freshPath);
+                } catch (IOException suppressed) {
+                    e.addSuppressed(suppressed);
+                }
+                throw e;
+            }
+
             List<LogSegment> toRemove = new ArrayList<>(segments);
             segments.clear();
+            segments.add(fresh);
             for (LogSegment old : toRemove) {
                 old.close();
                 Files.deleteIfExists(old.path());
             }
-
-            Path freshPath = directory.resolve(LogSegment.fileName(nextBaseIndex));
-            LogSegment fresh = LogSegment.open(freshPath, nextBaseIndex, true);
-            segments.add(fresh);
             syncDirectory(directory);
         } finally {
             lock.writeLock().unlock();
