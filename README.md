@@ -150,7 +150,7 @@ Before responding to any `RequestVote` or advancing its term, a node durably per
 - **Commit Safety (§5.4.2):**
   - A leader advances `commitIndex` only for entries from its **current term** once replicated to a quorum — never directly committing prior-term entries by replica count alone.
   - Follower `commitIndex` advances strictly monotonically (delayed/reordered heartbeats can never regress `commitIndex`).
-  - Committed entries are applied sequentially (`lastApplied + 1 .. commitIndex`) to the user-supplied `StateMachine`.
+  - Committed entries are applied sequentially (`lastApplied + 1 .. commitIndex`) to the user-supplied `StateMachine` outside `RaftNode.lock` via a dedicated single-threaded `raft-applier` worker (guarded by strict `stateMachineLock` → `lock` ordering) so slow state machines never stall heartbeats or elections.
 - **Deadlock-Free Concurrency & Testability:**
   - `RaftNode` snapshots outbound RPCs under its `ReentrantLock` and **releases the lock before invoking `RaftTransport`**, preventing lock-inversion deadlocks across synchronous or multi-threaded transports.
   - Supports both deterministic manual stepping (`startElection()`, `sendHeartbeats()`) for millisecond-fast unit tests and background timer execution (`start()`) for live clusters.
@@ -312,15 +312,15 @@ java -jar bench/target/benchmarks.jar SegmentedWalBenchmark -prof jfr
 
 ## Testing & Crash-Simulation Coverage
 
-All **137 automated tests** across **17 test suites** and **6 modules** compile cleanly under `-Xlint:all -Werror` and run automatically on every PR (with a per-module JUnit summary and automated merge-conflict monitor):
+All **142 automated tests** across **17 test suites** and **6 modules** compile cleanly under `-Xlint:all -Werror` and run automatically on every PR (with a per-module JUnit summary and automated merge-conflict monitor):
 
 | Module | Suites | Tests | What Is Verified |
 | :--- | :---: | :---: | :--- |
-| **`storage`** | 6 | **83** | Binary wire layout, defensive copies, single-bit-flip detection, segment rollover, O(1)/O(log S) reads, contiguous `readRange` reads, reusable 256 KiB direct `appendBatch` streaming, directory `LOCK`, write-failure rollback, missing prefix detection, prefix compaction (`truncatePrefix` + snapshot-aware reopen), exhaustive byte-by-byte torn-write recovery, zero-filled tails, and a 40-cycle crash/truncate/restart loop. |
-| **`raft`** | 5 | **33** | Atomic `FileRaftStateStore` & `FileSnapshotStore` persistence + orphaned `.tmp` cleanup, single-node & quorum elections, split-vote recovery, Raft §5.4.1 up-to-date check, heartbeat interval cadence, immediate `propose()` replication, Raft §5.3 fast conflict backtracking, `AppendEntries` contiguity & count/byte batch capping, committed-entry truncation guard, monotonic `commitIndex` guard on delayed heartbeats, per-peer in-flight RPC deduplication, conflict truncation, partition healing, Raft §5.4.2 commit safety, and cached `InstallSnapshot` catch-up. |
+| **`storage`** | 6 | **85** | Binary wire layout, defensive copies, single-bit-flip detection, segment rollover, O(1)/O(log S) reads, contiguous `readRange` reads, reusable 256 KiB direct `appendBatch` streaming, directory `LOCK`, single-segment & multi-segment atomic write-failure rollback, missing prefix detection, prefix compaction (`truncatePrefix`, crash-safe `resetToIndex`, snapshot-aware reopen), exhaustive byte-by-byte torn-write recovery, zero-filled tails, and a 40-cycle crash/truncate/restart loop. |
+| **`raft`** | 5 | **35** | Atomic `FileRaftStateStore` & `FileSnapshotStore` persistence + orphaned `.tmp` cleanup, `RaftConfig` duplicate/self peer validation, single-node & quorum elections, split-vote recovery, Raft §5.4.1 up-to-date check, heartbeat interval cadence, immediate `propose()` replication, Raft §5.3 fast conflict backtracking, `AppendEntries` contiguity & count/byte batch capping, committed-entry truncation guard, monotonic `commitIndex` guard on delayed heartbeats, non-blocking dedicated `StateMachine` applier worker, per-peer in-flight RPC deduplication, conflict truncation, partition healing, Raft §5.4.2 commit safety, and cached `InstallSnapshot` catch-up. |
 | **`transport`** | 1 | **4** | Live loopback gRPC `RequestVote`, `AppendEntries`, and `InstallSnapshot` round-trip (empty no-op and full 0–255 binary payloads), unreachable/unknown peer failure handling, and RPC `DEADLINE_EXCEEDED` expiration against slow servers. |
 | **`broker`** | 3 | **13** | Committed-only `highWatermark` isolation, `LogBroker` null-payload & post-close guards, follower `NotLeaderException` hint, failover history, live 3-node gRPC cluster E2E failover + full 3-node restart recovery, snapshot-compacted node WAL restart, partial-startup cleanup, and `RaftHttpServer` endpoints (JSON escaping for node IDs and leader hints, `413` payload cap, `503` closed-broker handling). |
-| **`chaos`** | 1 | **2** | Seeded 5-node deterministic fault-injection simulation (partitions, drops, reordering/duplication, node restarts) asserting zero Election Safety, Log Matching, and State Machine Safety violations plus bit-for-bit seed reproducibility. |
+| **`chaos`** | 1 | **3** | Seeded 5-node deterministic fault-injection simulation (partitions, drops, reordering/duplication, node restarts) asserting zero Election Safety, Log Matching (both term & payload mismatches), and State Machine Safety violations plus bit-for-bit seed reproducibility. |
 | **`bench`** | 1 | **2** | Smoke verification of `RecordCodecBenchmark` and `SegmentedWalBenchmark` harnesses. |
 
 ---
